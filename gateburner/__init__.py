@@ -224,19 +224,49 @@ def each(fn, jobs, *, workers=None, total=None, **options):
     width = capacity() if workers is None else workers
     if total is None and hasattr(jobs, "__len__"):
         total = len(jobs)
-    source = iter(jobs)
     with ProcessPoolExecutor(width, **options) as pool, tqdm(total=total) as meter:
-        pending = {}
+        for pair in completed(lambda job: pool.submit(fn, job), jobs, width):
+            meter.update()
+            yield pair
+
+
+def completed(submit, jobs, window):
+    """Bound submissions on a borrowed executor and drain outstanding work on close."""
+    if window < 1:
+        raise ValueError("positive window required")
+    source = iter(jobs)
+    pending = {}
+    try:
         while True:
-            while len(pending) < width:
+            while len(pending) < window:
                 try:
                     job = next(source)
                 except StopIteration:
                     break
-                pending[pool.submit(fn, job)] = job
+                pending[submit(job)] = job
             if not pending:
                 return
             done, _ = futures.wait(pending, return_when=futures.FIRST_COMPLETED)
             for future in done:
-                meter.update()
                 yield pending.pop(future), future.result()
+    finally:
+        for future in pending:
+            future.cancel()
+        if pending:
+            futures.wait(pending)
+
+
+def __getattr__(name):
+    """Keep executor-only and spawned workers free of pipeline dependencies."""
+    from importlib import import_module  # pylint: disable=import-outside-toplevel
+
+    for module, names in (
+        ("pipeline", ("Stage", "stage", "Cost", "run")),
+        ("work", ("Part", "partition")),
+        ("backend", ("Context",)),
+    ):
+        if name in names:
+            value = getattr(import_module(f".{module}", __name__), name)
+            globals()[name] = value
+            return value
+    raise AttributeError(name)

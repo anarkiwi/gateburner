@@ -1,0 +1,95 @@
+"""Worker device and kernel gate contracts."""
+
+from types import SimpleNamespace
+import subprocess
+import sys
+import numpy as np
+import pytest
+from gateburner import backend, checks
+
+
+@pytest.mark.parametrize("precision", ["single", "double"])
+@pytest.mark.parametrize("iq", [True, False])
+def test_power(precision, iq):
+    """Compare batched transforms to an independent double precision reference."""
+    ctx = backend.Context("cpu", precision)
+    x = np.arange(10).reshape(2, 5)
+    if iq:
+        x = x + 1j * x
+    result = ctx.host(ctx.fft.power(x.tolist()))
+    expected = np.fft.fft(x) if iq else np.fft.rfft(x)
+    np.testing.assert_allclose(result, abs(expected) ** 2, rtol=2e-6)
+    assert result.dtype == (np.float32 if precision == "single" else np.float64)
+
+
+def test_workspace():
+    """Check buffer lifetime and dtype changes."""
+    ctx = backend.Context("cpu")
+    first = ctx.workspace(3)
+    assert first is ctx.workspace((3,))
+    assert ctx.workspace(3, name="other") is not first
+    assert ctx.workspace(3, np.int32).dtype == np.int32
+    assert ctx.asarray([1, 2], np.int16).dtype == np.int16
+
+
+def test_devices(monkeypatch):
+    """Exercise absent, invisible and available GPU discovery."""
+    with pytest.raises(ValueError):
+        backend.Context("bogus")
+    with pytest.raises(ValueError):
+        backend.Context("cpu", "half")
+
+    def missing(_name):
+        raise ImportError
+
+    monkeypatch.setattr(backend, "import_module", missing)
+    assert backend.resolve_device("auto") == "cpu"
+    with pytest.raises(RuntimeError):
+        backend.resolve_device("cuda")
+    runtime = SimpleNamespace(getDeviceCount=lambda: 0)
+    monkeypatch.setattr(
+        backend,
+        "import_module",
+        lambda _: SimpleNamespace(cuda=SimpleNamespace(runtime=runtime)),
+    )
+    with pytest.raises(RuntimeError):
+        backend.resolve_device("cuda")
+    runtime.getDeviceCount = lambda: 1
+    assert backend.resolve_device("auto") == "cuda"
+
+
+def test_policy(tmp_path, monkeypatch):
+    """Detect alias violations and require all subprocess gates to pass."""
+    path = tmp_path / "kernel.py"
+    path.write_text(
+        "import numpy as np\nfrom scipy.fft import rfft as transform\n"
+        "x = transform(np.fft.fft(samples).astype(np.complex128))\n",
+        encoding="utf8",
+    )
+    monkeypatch.setattr(sys, "argv", ["checks", str(path)])
+    with pytest.raises(SystemExit) as failure:
+        checks.main()
+    assert len(str(failure.value).splitlines()) == 3
+    path.write_text("def kernel(ctx, x): return ctx.fft.power(x)", encoding="utf8")
+    calls = []
+    monkeypatch.setattr(
+        subprocess, "run", lambda args, check: calls.append((args, check))
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "checks",
+            str(path),
+            "--test",
+            "test_kernel",
+            "--baseline",
+            "old.jsonl",
+            "--trace",
+            str(tmp_path / "trace"),
+        ],
+    )
+    checks.main()
+    assert all(check for _, check in calls)
+    assert calls[-1][0][:3] == ["pysayme", "churn", "gate"]
+    assert "old.jsonl" in [str(part) for part in calls[-2][0]]

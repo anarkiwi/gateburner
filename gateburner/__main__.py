@@ -28,7 +28,7 @@ def dump(directory, row):
 def resources(row):
     """Show memory once per process and identify thread samples by TID."""
     if "tid" in row:
-        return ("TID", row["tid"], *row.get("stack", [])[:1])
+        return ("TID", row["tid"], *row.get("stack", [])[:1], row.get("cuda", ""))
     return (
         "RSS MiB",
         row.get("rss", 0) >> 20,
@@ -87,14 +87,87 @@ def report(state):
             print("  ", row["detail"], f"{now-row['updated']:.1f}s ago")
 
 
+def inspect_job(args, parser):
+    """Read the scheduler snapshot and its independent live pool samples."""
+    job = json.loads((args.directory / "job.json").read_text(encoding="utf8"))
+    if not job:
+        parser.error("waiting for admission")
+    pools = {}
+    for kind in {row["pool"] for row in job["stages"]}:
+        path = args.directory / kind / "status.json"
+        if path.exists():
+            state = json.loads(path.read_text(encoding="utf8"))
+            if state:
+                pools[kind] = state
+    if args.command == "stack":
+        for kind, state in pools.items():
+            if not state["finished"] and args.pid in state["workers"]:
+                dump(args.directory / kind, state["workers"][args.pid])
+                return
+        parser.error("expected an active worker PID or TID")
+    if args.json:
+        print(json.dumps(dict(job, pools=pools)))
+        return
+    print(job["status"], "reserved bytes", job["reserved"], "budget", job["budget"])
+    print("buffered", job["buffered"], job["blocked"], job["error"] or "")
+    for row in job["stages"]:
+        print(
+            row["name"],
+            row["pool"],
+            "active",
+            row["active"],
+            "queued",
+            row["queued"],
+            "complete",
+            row["completed"],
+            f"{row['rate']:.2f}/s",
+        )
+    for kind, state in pools.items():
+        print(kind)
+        show(state, args.command)
+
+
+def show(state, command):
+    """Select memory, worker or stall evidence from a snapshot."""
+    if command == "workers":
+        for worker, row in state["workers"].items():
+            print(worker, row["phase"], row.get("label", ""), row.get("detail", ""))
+    elif command == "memory":
+        print(
+            "coordinator",
+            state["coordinator"],
+            "cgroup",
+            state["cgroup"],
+            "GPU",
+            state["gpu"],
+        )
+        for row in state["workers"].values():
+            print(row["pid"], *resources(row))
+    else:
+        report(state)
+        if command == "explain":
+            for worker, row in state["workers"].items():
+                if row["phase"] == "running":
+                    age = state["time"] - row["updated"]
+                    print(
+                        worker,
+                        f"last progress {age:.1f}s ago",
+                        *row.get("stack", [])[:3],
+                    )
+
+
 def main():
     """Inspect snapshots without importing the application."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["status", "stack"])
+    parser.add_argument(
+        "command", choices=["status", "stack", "workers", "memory", "explain"]
+    )
     parser.add_argument("directory", type=Path)
     parser.add_argument("pid", type=str, nargs="?")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
+    if (args.directory / "job.json").exists():
+        return inspect_job(args, parser)
     state = json.loads((args.directory / "status.json").read_text())
     if not state:
         parser.error("waiting for first sample")
@@ -105,7 +178,8 @@ def main():
     elif args.json:
         print(json.dumps(state))
     else:
-        report(state)
+        show(state, args.command)
+    return None
 
 
 if __name__ == "__main__":

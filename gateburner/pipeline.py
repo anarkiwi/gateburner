@@ -1,0 +1,375 @@
+"""Bounded linear stages with lifetime reservations and lazy worker contexts."""
+
+from collections import deque
+from concurrent.futures import wait, FIRST_COMPLETED, ThreadPoolExecutor as Reader
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
+import inspect
+import json
+import math
+from pathlib import Path
+import sys
+import threading
+import time
+import uuid
+
+import psutil
+from tqdm import tqdm
+from threadpoolctl import threadpool_limits
+
+from . import ProcessPoolExecutor, ThreadPoolExecutor, capacity, _send, _worker
+from .backend import Context
+from .profile import memory
+from .transport import pack, Shared
+
+_local = threading.local()
+
+
+@dataclass(frozen=True)
+class Stage:
+    """A callable with resource and dispatch policy."""
+
+    fn: object
+    device: str = "cpu"
+    executor: str = "auto"
+    concurrency: int | None = None
+    precision: str = "single"
+    shared: bool = False
+    context: bool = False
+
+    def __post_init__(self):
+        if self.concurrency is not None and self.concurrency < 1:
+            raise ValueError("invalid concurrency")
+        if self.executor not in ("auto", "thread", "process"):
+            raise ValueError("invalid executor")
+        if self.device not in ("auto", "cpu", "cuda"):
+            raise ValueError("invalid device")
+
+
+def stage(fn=None, **policy):
+    """Annotate a callable without replacing its pickle identity."""
+
+    def register(func):
+        policy.setdefault("context", "ctx" in inspect.signature(func).parameters)
+        func.gateburner = Stage(func, **policy)
+        return func
+
+    return register if fn is None else register(fn)
+
+
+def _invoke(spec, value, snapshot, _label):
+    if isinstance(value, Shared):
+        value = value.load()
+    if spec.context:
+        key = (spec.device, spec.precision)
+        if not hasattr(_local, "contexts"):
+            _local.contexts = {}
+        if key not in _local.contexts:
+            _local.contexts[key] = Context(*key)
+        ctx = _local.contexts[key]
+        try:
+            result = spec.fn(value, ctx)
+        finally:
+            if ctx.device == "cuda":
+                _send(cuda=ctx.metrics())
+    else:
+        result = spec.fn(value)
+    return pack(result) if snapshot else result
+
+
+def _host():
+    available = psutil.virtual_memory().available
+    group = memory()
+    if group.get("limit") is not None:
+        available = min(available, max(0, group["limit"] - group["current"]))
+    return available
+
+
+@dataclass(frozen=True)
+class Cost:
+    """Incremental bytes held from admission through ordered delivery."""
+
+    host: int = 0
+    gpu: int = 0
+
+    def __post_init__(self):
+        if min(self.host, self.gpu) < 0:
+            raise ValueError("negative byte estimate")
+
+
+@dataclass
+class Item:
+    """One in-flight input."""
+
+    index: int
+    label: str
+    cost: Cost
+    value: object
+
+
+class Pipeline:
+    """One bounded run, with a shared pool for each execution resource."""
+
+    def __init__(self, stages, workers, directory, interval, budget, setup):
+        self.setup = setup
+        self.width = workers
+        self.directory = directory
+        self.interval = interval
+        self.budget = budget or Cost(_host())
+        self.stack = ExitStack()
+        self.pools = {}
+        self.running = {}
+        self.ready = {}
+        self.started = time.monotonic()
+        self.next_sample = 0
+        self.stats = []
+        self.stages = []
+        self.queues = []
+        self.used = Cost()
+        self.blocked = ""
+        for fn in stages:
+            spec = fn if isinstance(fn, Stage) else getattr(fn, "gateburner", Stage(fn))
+            device = spec.device
+            if device != "cpu":
+                ctx = Context(device, spec.precision)
+                device = ctx.device
+                spec = replace(spec, device=device)
+                if device == "cuda" and budget is None:
+                    self.budget = Cost(
+                        self.budget.host, ctx.xp.cuda.runtime.memGetInfo()[0]
+                    )
+            kind = spec.executor
+            if device == "cuda":
+                if kind == "process":
+                    raise ValueError("CUDA stages require threads")
+                kind = "cuda"
+            elif kind == "auto":
+                kind = "process"
+            if spec.shared and kind != "process":
+                raise ValueError("shared input requires a process")
+            self.stages.append(spec)
+            self.queues.append(deque())
+            self.stats.append(
+                dict(
+                    name=getattr(spec.fn, "__name__", type(spec.fn).__name__),
+                    pool=kind,
+                    active=0,
+                    completed=0,
+                    limit=spec.concurrency or (1 if kind == "cuda" else workers),
+                )
+            )
+
+    def pool(self, kind):
+        """Reuse workers across stages with the same execution model."""
+        if kind not in self.pools:
+            cls = ProcessPoolExecutor if kind == "process" else ThreadPoolExecutor
+            width = max(row["limit"] for row in self.stats if row["pool"] == kind)
+            self.pools[kind] = self.stack.enter_context(
+                cls(
+                    min(width, self.width),
+                    profile_dir=self.directory / kind,
+                    label=lambda _fn, args, _kwargs: args[-1],
+                    interval=self.interval,
+                    initializer=self.setup[0] if kind == "process" else None,
+                    initargs=self.setup[1] if kind == "process" else (),
+                )
+            )
+        return self.pools[kind]
+
+    def publish(self, status="running", error=None):
+        """Publish compact queue and reservation counters independently of pool samples."""
+        now = time.monotonic()
+        if status == "running" and now < self.next_sample:
+            return
+        self.next_sample = now + self.interval
+        elapsed = now - self.started
+        rows = [
+            dict(row, queued=len(q), rate=row["completed"] / elapsed)
+            for row, q in zip(self.stats, self.queues)
+        ]
+        state = dict(
+            status=status,
+            stages=rows,
+            elapsed=elapsed,
+            time=time.time(),
+            budget=vars(self.budget),
+            reserved=vars(self.used),
+            buffered=len(self.ready),
+            blocked=self.blocked,
+            error=error,
+        )
+        temp = self.directory / "job.tmp"
+        temp.write_text(json.dumps(state), encoding="utf8")
+        temp.replace(self.directory / "job.json")
+
+    def admit(self, item):
+        """Reserve the entire path to avoid interstage resource deadlocks."""
+        total = Cost(self.used.host + item.cost.host, self.used.gpu + item.cost.gpu)
+        for resource, amount in vars(total).items():
+            if amount > getattr(self.budget, resource):
+                self.blocked = (
+                    f"{item.label} needs {getattr(item.cost,resource)} {resource} bytes"
+                )
+                if not self.running and not any(self.queues) and not self.ready:
+                    raise MemoryError(self.blocked)
+                return False
+        self.blocked = ""
+        self.used = total
+        self.queues[0].append(item)
+        return True
+
+    def dispatch(self):
+        """Prioritize downstream work and cap combined CPU concurrency."""
+        for i in reversed(range(len(self.stages))):
+            row, spec, q = self.stats[i], self.stages[i], self.queues[i]
+            while q and row["active"] < row["limit"]:
+                if (
+                    sum(
+                        r["active"]
+                        for r in self.stats
+                        if (r["pool"] == "cuda") == (row["pool"] == "cuda")
+                    )
+                    >= self.width
+                ):
+                    break
+                item = q.popleft()
+                pool = self.pool(row["pool"])
+                snapshot = (
+                    row["pool"] != "process"
+                    and i + 1 < len(self.stages)
+                    and self.stages[i + 1].shared
+                )
+                if spec.shared and not isinstance(item.value, Shared):
+                    item.value = pack(item.value)
+                future = pool.submit(
+                    _invoke, spec, item.value, snapshot, f"{row['name']} {item.label}"
+                )
+                if not isinstance(item.value, Shared):
+                    item.value = None
+                self.running[future] = (i, item)
+                row["active"] += 1
+
+    def finish(self, reading):
+        """Advance completed futures without waiting for input order."""
+        futures = list(self.running)
+        if reading is not None:
+            futures.append(reading)
+        done, _ = wait(futures, return_when=FIRST_COMPLETED)
+        done.discard(reading)
+        for future in done:
+            i, item = self.running.pop(future)
+            self.stats[i]["active"] -= 1
+            item.value = future.result()
+            self.stats[i]["completed"] += 1
+            if i + 1 < len(self.stages):
+                self.queues[i + 1].append(item)
+            else:
+                self.ready[item.index] = item
+
+    def execute(self, source, window, ordered, meter, streaming):
+        """Count ordered results against admission until the caller consumes them."""
+        reader = self.stack.enter_context(Reader(1)) if streaming else None
+        reading = None
+        pending = None
+        exhausted = False
+        count = 0
+        delivered = 0
+        while True:
+            while self.ready and (not ordered or delivered in self.ready):
+                item = self.ready.pop(
+                    delivered if ordered else next(iter(self.ready), None)
+                )
+                self.used = Cost(
+                    self.used.host - item.cost.host, self.used.gpu - item.cost.gpu
+                )
+                count -= 1
+                delivered += 1
+                meter.update()
+                result, item.value = item.value, None
+                yield result
+                del result
+            while count < window and not exhausted:
+                if pending is None:
+                    if reader:
+                        if reading is None:
+                            reading = reader.submit(next, source, None)
+                        if not reading.done():
+                            break
+                        pending = reading.result()
+                        reading = None
+                    else:
+                        pending = next(source, None)
+                    if pending is None:
+                        exhausted = True
+                        break
+                if not self.admit(pending):
+                    break
+                count += 1
+                pending = None
+            if not count and exhausted:
+                return
+            self.dispatch()
+            self.publish()
+            self.finish(reading)
+
+
+def _items(inputs, estimate, label):
+    for index, value in enumerate(inputs):
+        yield Item(
+            index,
+            str(label(value))[:400] if label else str(index),
+            estimate(value),
+            value,
+        )
+
+
+def run(  # pylint: disable=too-many-locals
+    inputs,
+    *stages,
+    workers=None,
+    window=None,
+    estimate=lambda _: Cost(),
+    budget=None,
+    ordered=False,
+    streaming=False,
+    label=None,
+    profile_dir=None,
+    interval=1.0,
+    total=None,
+    initializer=None,
+    initargs=(),
+):
+    """Yield completed results. Estimate peak live bytes per input, including outputs."""
+    if hasattr(_worker, "writer"):
+        raise RuntimeError("cannot start a nested pipeline inside a worker")
+    width = capacity() if workers is None else workers
+    window = 2 * width if window is None else window
+    if not stages or min(width, window, interval) <= 0 or not math.isfinite(interval):
+        raise ValueError("positive limits and at least one stage required")
+    directory = Path(profile_dir or Path(".gateburner") / uuid.uuid4().hex).absolute()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    job = Pipeline(
+        stages,
+        width,
+        directory,
+        interval,
+        budget,
+        (initializer, initargs),
+    )
+    with (directory / "job.json").open("x", encoding="utf8") as stream:
+        stream.write("{}")
+    print(f"gateburner status {directory}", file=sys.stderr)
+    if total is None and hasattr(inputs, "__len__"):
+        total = len(inputs)
+    try:
+        with threadpool_limits(1), job.stack, tqdm(total=total) as meter:
+            yield from job.execute(
+                _items(inputs, estimate, label), window, ordered, meter, streaming
+            )
+    except BaseException as exc:
+        job.publish(
+            "cancelled" if isinstance(exc, GeneratorExit) else "failed",
+            f"{type(exc).__name__}: {exc}",
+        )
+        raise
+    job.publish("finished")
