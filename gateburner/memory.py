@@ -5,12 +5,14 @@ from functools import wraps
 import math
 import os
 import resource as usage
+import sys
 import threading
 import time
 
 import psutil
 
 from .profile import memory
+from .lanes import acquire
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +87,7 @@ def footprint(value, *, single=False):
     return Cost(host, gpu)
 
 
-def resource(*, device="auto", nbytes=0):
+def resource(*, device="auto", nbytes=0, managed=False):
     """Cache a factory once per worker context, with optional persistent reservation."""
     if device not in ("cpu", "cuda", "auto") or nbytes < 0:
         raise ValueError("invalid resource policy")
@@ -98,10 +100,12 @@ def resource(*, device="auto", nbytes=0):
             if not hasattr(ctx, "resources"):
                 ctx.resources = {}
             if cached not in ctx.resources:
-                ctx.resources[cached] = factory(ctx)
+                value = factory(ctx)
+                ctx.resources[cached] = acquire(value) if managed else value
             return ctx.resources[cached]
 
         cached.nbytes = nbytes
+        cached.managed = managed
         return cached
 
     return decorate
@@ -152,6 +156,7 @@ class Admission:
         self.free = self.headroom()
         self.estimators = ()
         self.budget = budget or self.free
+        self.unavailable = Cost()
         self.refresh_at = time.monotonic() + interval
         self.workers = {}
         self.cached = Cost()
@@ -169,8 +174,12 @@ class Admission:
         if self.device is not None:
             xp = self.device.xp
             gpu = (
-                xp.cuda.runtime.memGetInfo()[0]
-                + xp.get_default_memory_pool().free_bytes()
+                xp.cuda.mem_get_info()[0]
+                if xp is sys.modules.get("torch")
+                else (
+                    xp.cuda.runtime.memGetInfo()[0]
+                    + xp.get_default_memory_pool().free_bytes()
+                )
             )
         return Cost(host_available(), gpu)
 
@@ -181,14 +190,14 @@ class Admission:
 
     def reserve(self, stages, stats, width):
         """Account for every declared model once per compatible worker."""
-        self.estimators = tuple(
-            (s.device, s.workspace) for s in stages if s.workspace is not None
-        )
+        self.estimators = tuple((s.device, s.workspace) for s in stages)
         pools = {}
         for spec, row in zip(stages, stats):
             kind = row["pool"]
             resources, slots = pools.get(kind, (set(), 0))
-            resources.update((spec.precision, fn) for fn in spec.resources)
+            resources.update(
+                ((spec.precision, spec.backend), fn) for fn in spec.resources
+            )
             pools[kind] = (resources, max(slots, min(width, row["limit"])))
         for kind, (resources, slots) in pools.items():
             size = sum(fn.nbytes for _, fn in resources)
@@ -199,7 +208,7 @@ class Admission:
     def provision(self, cost, rows):
         """Keep at least one worker per pool and fit replicas beside the first path."""
         self.declared = sum(self.per_slot.values(), Cost())
-        extra = self.budget.available(self.declared + cost)
+        extra = self.budget.available(self.declared + cost + self.unavailable)
         counts = dict.fromkeys(self.slots, 1)
         for level in range(1, max(self.slots.values())):
             for kind, slots in self.slots.items():
@@ -236,19 +245,22 @@ class Admission:
         if now >= self.refresh_at:
             self.free = self.headroom()
             self.refresh_at = now + self.interval
-        available = self.budget.available(self.persistent)
+        available = self.budget.available(self.persistent + self.unavailable)
         return Cost(
             min(self.free.host, available.host),
             min(self.free.gpu, available.gpu) if self.device else available.gpu,
         )
 
-    def estimate(self, value):
+    def estimate(self, value, path):
         """Account for a device copy on heterogeneous paths."""
         base = footprint(value)
-        if self.device:
+        if self.device and any(self.estimators[i][0] == "cuda" for i in path):
             base = Cost(base.host, base.gpu + base.host)
         extra = Cost()
-        for device, estimate in self.estimators:
+        for i in path:
+            device, estimate = self.estimators[i]
+            if estimate is None:
+                continue
             size = estimate(value)
             if not isinstance(size, Cost):
                 size = Cost(gpu=size) if device == "cuda" else Cost(size)
@@ -265,10 +277,13 @@ class Admission:
                 Cost(min(peak.host, limit.host), min(peak.gpu, limit.gpu))
             )
         total = self.used + request
-        if not total.fits(limit) or not self.persistent.fits(self.budget):
+        if not total.fits(limit) or not (self.persistent + self.unavailable).fits(
+            self.budget
+        ):
             kind = (
                 "host"
-                if total.host > limit.host or self.persistent.host > self.budget.host
+                if total.host > limit.host
+                or self.persistent.host + self.unavailable.host > self.budget.host
                 else "gpu"
             )
             self.blocked = (
@@ -276,6 +291,10 @@ class Admission:
                 f"available {getattr(limit,kind)} after persistent reservations"
             )
             if not active:
+                if self.unavailable != Cost() and (request + self.persistent).fits(
+                    self.budget
+                ):
+                    return False
                 raise MemoryError(self.blocked)
             return False
         self.blocked = ""

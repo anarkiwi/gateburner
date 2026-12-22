@@ -1,6 +1,6 @@
 """Per-thread CUDA pool activity and optional process-level PyTorch deltas."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 import sys
 
@@ -69,7 +69,8 @@ def measure(ctx, strict=True, max_allocated=None):
             ctx.strict = False
         return
     before = _torch()
-    hook = _hook(ctx.xp.cuda.MemoryHook)(counters)
+    tensor = ctx.xp is sys.modules.get("torch")
+    hook = nullcontext() if tensor else _hook(ctx.xp.cuda.MemoryHook)(counters)
     with hook:
         ctx.activity = counters
         ctx.strict = strict
@@ -90,7 +91,12 @@ def measure(ctx, strict=True, max_allocated=None):
                 counters["torch_process_peak"] = after.get(
                     "allocated_bytes.all.peak", 0
                 )
-    if max_allocated is not None and counters["allocated_bytes"] > max_allocated:
+    allocated = (
+        counters.get("torch_allocated_bytes", 0)
+        if tensor
+        else counters["allocated_bytes"]
+    )
+    if max_allocated is not None and allocated > max_allocated:
         raise MemoryError(
             f"CUDA allocation churn exceeded {max_allocated} bytes: {counters}"
         )

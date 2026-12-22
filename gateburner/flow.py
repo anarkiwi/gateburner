@@ -1,0 +1,169 @@
+"""Coordinator-side grouping, ordered joins and durable result barriers."""
+
+from collections import deque
+from contextlib import closing
+from functools import reduce
+from itertools import chain, pairwise
+import json
+from operator import index
+import sqlite3
+from threading import Lock
+
+from .pipeline import run
+from .control import Inbox
+from .work import Part
+
+
+def batches(items, *, limit, weight, max_items=None, group=None):
+    """Pack adjacent compatible items under a positive integer weight ceiling."""
+    limit = index(limit)
+    count = limit if max_items is None else index(max_items)
+    if min(limit, count) < 1:
+        raise ValueError("positive batch limits required")
+    batch = []
+    used = 0
+    previous = None
+    for item in items:
+        size = index(weight(item))
+        if not 1 <= size <= limit:
+            raise ValueError(f"weight {size} outside 1..{limit}")
+        kind = group(item) if group is not None else None
+        if batch and (used + size > limit or previous != kind):
+            yield batch
+            batch, used = [], 0
+        batch.append(item)
+        previous = kind
+        used += size
+        if used == limit or len(batch) == count:
+            yield batch
+            batch, used = [], 0
+    if batch:
+        yield batch
+
+
+def _fixed(item):
+    if isinstance(item, Part) and item.minimum is not None:
+        raise ValueError("keyed runs require indivisible descriptors")
+    return item
+
+
+def _ordered(options):
+    if not options.pop("ordered", True):
+        raise ValueError("ordered delivery required")
+
+
+def scatter(inputs, expand, *stages, key, initial, combine, **options):
+    """Expand each parent and fold its child results in order. Skip empty groups."""
+    _ordered(options)
+    if isinstance(inputs, Inbox):
+        options["streaming"] = inputs
+    tags = deque()
+
+    def children():
+        end = object()
+        for parent in inputs:
+            identity = key(parent)
+            for child, following in pairwise(chain(expand(parent), (end,))):
+                tags.append((identity, following is end))
+                yield _fixed(child)
+
+    aggregate = initial()
+    with closing(run(children(), *stages, ordered=True, **options)) as results:
+        for result in results:
+            identity, last = tags.popleft()
+            aggregate = combine(aggregate, result)
+            if last:
+                yield identity, aggregate
+                aggregate = initial()
+
+
+def reduce_run(inputs, *stages, initial, combine, **options):
+    """Return one folded result after all stages have shut down."""
+    with closing(run(inputs, *stages, **options)) as results:
+        return reduce(combine, results, initial)
+
+
+def _identity(value):
+    if not isinstance(value, str) or not value:
+        raise ValueError("expected a nonempty string key")
+    return value
+
+
+class Checkpoint:
+    """Durable JSON results for a single coordinator and repeatable source."""
+
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS results "
+            "(id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.db.close()
+
+    def __contains__(self, key):
+        return (
+            self.db.execute(
+                "SELECT 1 FROM results WHERE id=?", (_identity(key),)
+            ).fetchone()
+            is not None
+        )
+
+    def pending(self, inputs, key):
+        """Filter a replayable descriptor stream by committed ID."""
+        for item in inputs:
+            if key(item) not in self:
+                yield item
+
+    def commit(self, key, result):
+        """Commit a JSON record atomically and reject conflicting replays."""
+        payload = json.dumps(result, sort_keys=True, allow_nan=False)
+        with self.db:
+            row = self.db.execute(
+                "INSERT INTO results VALUES (?,?) ON CONFLICT(id) DO NOTHING",
+                (_identity(key), payload),
+            )
+            if row.rowcount:
+                return True
+            prior = self.db.execute(
+                "SELECT payload FROM results WHERE id=?", (key,)
+            ).fetchone()
+            if prior[0] != payload:
+                raise ValueError(f"conflicting result for {key}")
+            return False
+
+    def items(self):
+        """Stream all committed results in first-commit order."""
+        for key, payload in self.db.execute(
+            "SELECT id,payload FROM results ORDER BY rowid"
+        ):
+            yield key, json.loads(payload)
+
+    def run(self, inputs, *stages, key, **options):
+        """Yield newly committed pairs. Replay the source on restart."""
+        if isinstance(inputs, Inbox):
+            options["streaming"] = inputs
+        ids = set()
+        lock = Lock()
+
+        def pending():
+            for item in inputs:
+                identity = _identity(key(item))
+                with lock:
+                    if identity in ids or identity in self:
+                        continue
+                    ids.add(identity)
+                yield _fixed(item)
+
+        with closing(run(pending(), *stages, result_key=key, **options)) as results:
+            for identity, value in results:
+                with lock:
+                    ids.remove(identity)
+                    committed = self.commit(identity, value)
+                if committed:
+                    yield identity, value

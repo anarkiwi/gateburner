@@ -117,11 +117,10 @@ def inspect_job(args, parser):
         parser.error("waiting for admission")
     pools = {}
     for kind in {row["pool"] for row in job["stages"]}:
-        path = args.directory / kind / "status.json"
-        if path.exists():
+        for path in args.directory.glob(f"{kind}*/status.json"):
             state = json.loads(path.read_text(encoding="utf8"))
             if state:
-                pools[kind] = state
+                pools[path.parent.name] = state
     if args.command == "stack":
         for kind, state in pools.items():
             if not state["finished"] and args.pid in state["workers"]:
@@ -132,6 +131,16 @@ def inspect_job(args, parser):
         print(json.dumps(dict(job, pools=pools)))
         return
     print(job["status"], "reserved bytes", job["reserved"], "budget", job["budget"])
+    print(
+        "control",
+        job.get("control", {}),
+        "inbox",
+        job.get("inbox"),
+        "source seconds",
+        job.get("source_s"),
+        "consumer seconds",
+        job.get("consumer_s"),
+    )
     if "observed_peak" in job:
         print(
             "retained",

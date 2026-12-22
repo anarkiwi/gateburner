@@ -1,8 +1,14 @@
 """Bounded linear stages with lifetime reservations and lazy worker contexts."""
 
-from concurrent.futures import wait, FIRST_COMPLETED, ThreadPoolExecutor as Reader
+from concurrent.futures import (
+    CancelledError,
+    wait,
+    FIRST_COMPLETED,
+    ThreadPoolExecutor as Reader,
+)
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 import inspect
 import json
 import math
@@ -17,8 +23,13 @@ from threadpoolctl import threadpool_limits
 
 from . import ProcessPoolExecutor, ThreadPoolExecutor, capacity, _send, _worker
 from .backend import Context
+from .tensors import TensorContext
+from .lanes import Lanes
+from .isolation import Isolated
+from .control import AdmissionControl, Inbox
 from .memory import Admission, Cost, footprint, high_water, observation
 from .policy import enforce
+from .placement import Routes
 from .runtime import audit
 from .utilization import StageQueue, timed
 from .work import Part
@@ -42,8 +53,29 @@ class Stage:
     strict: bool = True
     max_allocated: int | None = None
     workspace: object = None
+    affinity: object = None
+    timeout: float | None = None
+    on_timeout: object = None
+    backend: str = "array"
 
     def __post_init__(self):
+        if self.backend not in ("array", "torch"):
+            raise ValueError("invalid backend")
+        if self.timeout is not None and (
+            not math.isfinite(self.timeout) or self.timeout <= 0
+        ):
+            raise ValueError("expected a positive timeout")
+        if self.timeout is not None and (
+            self.device != "cpu"
+            or self.executor == "thread"
+            or self.affinity is not None
+            or any((self.shared, self.resources))
+        ):
+            raise ValueError(
+                "timeout requires an independent CPU process without leases"
+            )
+        if self.on_timeout is not None and self.timeout is None:
+            raise ValueError("on_timeout requires timeout")
         if self.precision not in ("single", "double"):
             raise ValueError("invalid precision")
         if self.concurrency is not None and self.concurrency < 1:
@@ -65,15 +97,27 @@ def stage(fn=None, **policy):
     return register if fn is None else register(fn)
 
 
+def _validate(spec):
+    if spec.strict:
+        enforce(spec.fn, spec.device, spec.precision)
+        for factory in spec.resources:
+            enforce(inspect.unwrap(factory), spec.device, spec.precision)
+
+
+def _context(spec, device):
+    cls = TensorContext if spec.backend == "torch" else Context
+    return cls(device, spec.precision)
+
+
 def _invoke(spec, value, snapshot, next_device, _label):
     before = None if hasattr(_worker, "tid") else high_water()
     if isinstance(value, Shared):
         value = value.load()
-    key = (spec.device, spec.precision)
+    key = (spec.device, spec.precision, spec.backend)
     if not hasattr(_local, "contexts"):
         _local.contexts = {}
     if key not in _local.contexts:
-        _local.contexts[key] = Context(*key)
+        _local.contexts[key] = _context(spec, spec.device)
     ctx = _local.contexts[key]
     for factory in spec.resources:
         factory(ctx)
@@ -114,12 +158,28 @@ class Item:
     label: str
     cost: Cost
     value: object
+    identity: object = None
+    keys: tuple = ()
+    path: tuple = ()
+    step: int = 0
+
+    @property
+    def following(self):
+        """Queue receiving this result, or None at delivery."""
+        return self.path[self.step + 1] if self.step + 1 < len(self.path) else None
 
 
 class Pipeline:
     """One bounded run, with a shared pool for each execution resource."""
 
-    def __init__(self, stages, workers, directory, interval, budget, setup):
+    def __init__(
+        self, stages, workers, directory, interval, budget, setup, controller, placement
+    ):
+        self.routes = Routes(placement)
+        self.controller = controller
+        self.inbox = None
+        self.consumer_time = 0.0
+        self.read_time = 0.0
         self.setup = setup
         self.width = workers
         self.directory = directory
@@ -136,60 +196,99 @@ class Pipeline:
         self.queues = []
         for fn in stages:
             spec = fn if isinstance(fn, Stage) else getattr(fn, "gateburner", Stage(fn))
-            if spec.strict:
-                enforce(spec.fn, spec.device, spec.precision)
-                for factory in spec.resources:
-                    enforce(inspect.unwrap(factory), spec.device, spec.precision)
-            device = spec.device
-            if device != "cpu":
-                ctx = Context(device, spec.precision)
-                device = ctx.device
-                spec = replace(spec, device=device)
-                if device == "cuda":
-                    accelerator = ctx
-            kind = spec.executor
-            if device == "cuda":
-                if kind == "process":
-                    raise ValueError("CUDA stages require threads")
-                kind = "cuda"
-            elif kind == "auto":
-                kind = "process"
-            if spec.shared and kind != "process":
-                raise ValueError("shared input requires a process")
-            self.stages.append(spec)
-            self.queues.append(StageQueue())
-            self.stats.append(
-                dict(
-                    name=getattr(spec.fn, "__name__", type(spec.fn).__name__),
-                    pool=kind,
-                    active=0,
-                    completed=0,
-                    peak_host=0,
-                    peak_gpu=0,
-                    limit=spec.concurrency or (1 if kind == "cuda" else workers),
+            _validate(spec)
+            if spec.device != "cpu":
+                device = (
+                    "cpu"
+                    if spec.device == "auto" and budget is not None and not budget.gpu
+                    else spec.device
                 )
-            )
-
+                ctx = _context(spec, device)
+                if ctx.device == "cuda":
+                    accelerator = ctx
+                alternate = bool(
+                    placement is not None
+                    and spec.device == "auto"
+                    and ctx.device == "cuda"
+                )
+                if alternate and spec.affinity is not None:
+                    raise ValueError("affinity needs a fixed device")
+                self.routes.add(len(self.stages), alternate)
+                self.add_stage(replace(spec, device=ctx.device), workers)
+                if alternate:
+                    self.add_stage(replace(spec, device="cpu"), workers)
+            else:
+                self.routes.add(len(self.stages), False)
+                self.add_stage(spec, workers)
+        controller.cuda_width = min(
+            workers,
+            max((s["limit"] for s in self.stats if s["pool"] == "cuda"), default=0),
+        )
+        self.requires_cuda = any(
+            self.stages[i].device == "cuda" for i in self.routes.cpu
+        )
         self.memory = Admission(budget, accelerator, interval)
         self.memory.reserve(self.stages, self.stats, workers)
+        self.handlers = [s.on_timeout for s in self.stages]
+        self.affinity = [s.affinity for s in self.stages]
+        self.lanes = {
+            r["pool"]
+            for s, r in zip(self.stages, self.stats)
+            if s.affinity is not None
+            or any(getattr(f, "managed", False) for f in s.resources)
+        }
         self.stages = [
-            replace(spec, workspace=None) if spec.workspace is not None else spec
+            replace(spec, workspace=None, affinity=None, on_timeout=None)
             for spec in self.stages
         ]
+
+    def add_stage(self, spec, workers):
+        """Create one execution queue for a resolved stage."""
+        device = spec.device
+        kind = "isolated" if spec.timeout else spec.executor
+        if device == "cuda":
+            if kind == "process":
+                raise ValueError("CUDA stages require threads")
+            kind = "cuda"
+        elif kind == "auto":
+            kind = "process"
+        if spec.shared and kind != "process":
+            raise ValueError("shared input requires a process")
+        self.stages.append(spec)
+        self.queues.append(StageQueue())
+        self.stats.append(
+            dict(
+                name=getattr(spec.fn, "__name__", type(spec.fn).__name__),
+                pool=kind,
+                backend=spec.backend,
+                device=device,
+                active=0,
+                completed=0,
+                peak_host=0,
+                peak_gpu=0,
+                timeouts=0,
+                limit=spec.concurrency or (1 if kind == "cuda" else workers),
+            )
+        )
 
     def pool(self, kind):
         """Reuse workers across stages with the same execution model."""
         if kind not in self.pools:
-            cls = ProcessPoolExecutor if kind == "process" else ThreadPoolExecutor
+            cls = {"isolated": Isolated, "process": ProcessPoolExecutor}.get(
+                kind, ThreadPoolExecutor
+            )
             width = max(row["limit"] for row in self.stats if row["pool"] == kind)
+            factory = partial(Lanes, cls) if kind in self.lanes else cls
             self.pools[kind] = self.stack.enter_context(
-                cls(
+                factory(
                     min(width, self.width),
                     profile_dir=self.directory / kind,
                     label=lambda _fn, args, _kwargs: args[-1],
                     interval=self.interval,
-                    initializer=self.setup[0] if kind == "process" else None,
-                    initargs=self.setup[1] if kind == "process" else (),
+                    initializer=(
+                        self.setup[0] if kind in ("process", "isolated") else None
+                    ),
+                    initargs=self.setup[1] if kind in ("process", "isolated") else (),
                 )
             )
         return self.pools[kind]
@@ -216,6 +315,10 @@ class Pipeline:
             elapsed=elapsed,
             time=time.time(),
             **self.memory.state(),
+            control=self.controller.status,
+            consumer_s=self.consumer_time,
+            source_s=self.read_time,
+            inbox=self.inbox.state() if self.inbox is not None else None,
             buffered=len(self.ready),
             error=error,
         )
@@ -223,29 +326,39 @@ class Pipeline:
         temp.write_text(json.dumps(state), encoding="utf8")
         temp.replace(self.directory / "job.json")
 
+    def available(self, kind):
+        """Reserve real pool slots before removing work from the shared queue."""
+        cuda = kind == "cuda"
+        active = sum(r["active"] for r in self.stats if (r["pool"] == "cuda") == cuda)
+        if active >= max(1, self.controller.limit(cuda)):
+            return False
+        rows = [r for r in self.stats if r["pool"] == kind]
+        return sum(r["active"] for r in rows) < max(r["limit"] for r in rows)
+
     def dispatch(self):
         """Prioritize downstream work and cap combined CPU concurrency."""
         for i in reversed(range(len(self.stages))):
             row, spec, q = self.stats[i], self.stages[i], self.queues[i]
             while q and row["active"] < row["limit"]:
-                if (
-                    sum(
-                        r["active"]
-                        for r in self.stats
-                        if (r["pool"] == "cuda") == (row["pool"] == "cuda")
-                    )
-                    >= self.width
-                ):
+                if not self.available(row["pool"]):
                     break
-                item = q.popleft()
                 pool = self.pool(row["pool"])
+                if isinstance(pool, Lanes):
+                    item = q.take(
+                        lambda element, pool=pool, i=i: pool.available(element.keys[i])
+                    )
+                    if item is None:
+                        break
+                else:
+                    item = q.popleft()
                 snapshot = (
                     row["pool"] != "process"
-                    and i + 1 < len(self.stages)
-                    and self.stages[i + 1].shared
+                    and row["pool"] != "isolated"
+                    and item.following is not None
+                    and self.stages[item.following].shared
                 )
                 if (
-                    i == 0
+                    item.step == 0
                     and spec.strict
                     and spec.device == "cpu"
                     and footprint(item.value).gpu
@@ -259,10 +372,16 @@ class Pipeline:
                     spec,
                     item.value,
                     snapshot,
-                    self.stages[i + 1].device if i + 1 < len(self.stages) else None,
+                    (
+                        self.stages[item.following].device
+                        if item.following is not None
+                        else None
+                    ),
                     f"{row['name']} {item.label}",
+                    **({"key": item.keys[i]} if isinstance(pool, Lanes) else {}),
+                    **({"timeout": spec.timeout} if spec.timeout else {}),
                 )
-                if not isinstance(item.value, Shared):
+                if not isinstance(item.value, Shared) and self.handlers[i] is None:
                     item.value = None
                 self.running[future] = (i, item)
                 row["active"] += 1
@@ -272,30 +391,86 @@ class Pipeline:
         futures = list(self.running)
         if reading is not None:
             futures.append(reading)
-        done, _ = wait(futures, return_when=FIRST_COMPLETED)
+        if self.controller.signal is not None:
+            futures.append(self.controller.signal)
+        delay = self.controller.delay(self.interval)
+        if not futures:
+            threading.Event().wait(delay)
+            return
+        done, _ = wait(futures, timeout=delay, return_when=FIRST_COMPLETED)
         done.discard(reading)
+        done.discard(self.controller.signal)
         for future in done:
             i, item = self.running.pop(future)
             self.stats[i]["active"] -= 1
-            item.value, (worker, held, peak) = self.queues[i].result(future)
-            self.memory.observe(self.stats[i]["pool"], worker, held, peak)
+            try:
+                item.value, (worker, held, peak) = self.queues[i].result(future)
+                self.memory.observe(self.stats[i]["pool"], worker, held, peak)
+            except TimeoutError:
+                if self.handlers[i] is None:
+                    raise
+                self.stats[i]["timeouts"] += 1
+                item.value = self.handlers[i](item.value)
+                peak = footprint(
+                    item.value,
+                    single=self.stages[i].strict
+                    and self.stages[i].precision == "single",
+                )
             self.stats[i]["peak_host"] = max(self.stats[i]["peak_host"], peak.host)
             self.stats[i]["peak_gpu"] = max(self.stats[i]["peak_gpu"], peak.gpu)
             self.stats[i]["completed"] += 1
-            if i + 1 < len(self.stages):
-                self.queues[i + 1].append(item)
+            if item.following is not None:
+                item.step += 1
+                target = item.path[item.step]
+                self.queues[target].append(item, key=item.keys[target])
             else:
                 self.ready[item.index] = item
 
-    def execute(self, source, window, ordered, meter, streaming):
+    def enqueue(self, source, pending, meter, count):
+        """Assign an input once memory is available."""
+        if self.routes.mixed and not self.controller.limit(True):
+            source.assign(pending, force_cpu=True)
+        if pending.index == 0:
+            self.memory.provision(pending.cost, self.stats)
+        pending = source.fit(pending, meter, force_cpu=not self.controller.limit(True))
+        if (
+            self.routes.mixed
+            and source.automatic
+            and pending.path is self.routes.cuda
+            and not pending.cost.fits(self.memory.capacity())
+        ):
+            source.assign(pending, force_cpu=True)
+        if not self.memory.admit(pending, count, source.automatic):
+            return False
+        if source.result_key:
+            pending.identity = source.result_key(pending.value)
+        pending.keys = tuple(
+            fn(pending.value) if fn is not None else None for fn in self.affinity
+        )
+        for i in pending.path[1:]:
+            if pending.keys[i] is not None:
+                self.queues[i].expect(pending.index, pending.keys[i])
+        self.queues[pending.path[0]].append(pending)
+        return True
+
+    def reader(self, streaming):
+        """Make an idle live input interruptible before draining the reader."""
+        if not streaming:
+            return None
+        reader = self.stack.enter_context(Reader(1))
+        if self.inbox is not None:
+            self.stack.callback(self.inbox.close)
+        return reader
+
+    def execute(self, source, ordered, meter, reader):
         """Count ordered results against admission until the caller consumes them."""
-        reader = self.stack.enter_context(Reader(1)) if streaming else None
         reading = None
         pending = None
         exhausted = False
         count = 0
         delivered = 0
         while True:
+            self.controller.refresh(self.memory, self.requires_cuda)
             while self.ready and (not ordered or delivered in self.ready):
                 item = self.ready.pop(
                     delivered if ordered else next(iter(self.ready), None)
@@ -305,45 +480,56 @@ class Pipeline:
                 delivered += 1
                 meter.update()
                 result, item.value = item.value, None
-                yield result
+                start = time.monotonic()
+                yield (item.identity, result) if source.result_key else result
+                self.consumer_time += time.monotonic() - start
                 del result
-            while count < window and not exhausted:
+                self.controller.refresh(self.memory, self.requires_cuda)
+            while (
+                count < self.controller.slots
+                and not exhausted
+                and not self.controller.paused
+            ):
                 if pending is None:
                     if reader:
                         if reading is None:
-                            reading = reader.submit(source.read)
+                            reading = reader.submit(timed, source.read)
                         if not reading.done():
                             break
-                        pending = source.prepare(reading.result())
+                        value, duration = reading.result()
                         reading = None
                     else:
-                        pending = source.prepare(source.read())
+                        value, duration = timed(source.read)
+                    self.read_time += duration
+                    pending = source.prepare(value)
+                    del value
                     if pending is None:
                         exhausted = True
                         break
-                if pending.index == 0:
-                    self.memory.provision(pending.cost, self.stats)
-                pending = source.fit(pending, meter)
-                if not self.memory.admit(pending, count, source.automatic):
+                self.controller.refresh(self.memory, self.requires_cuda)
+                if self.controller.paused or count >= self.controller.slots:
                     break
-                self.queues[0].append(pending)
+                if not self.enqueue(source, pending, meter, count):
+                    break
                 count += 1
                 pending = None
             if not count and exhausted:
                 return
             self.dispatch()
             self.publish()
-            self.finish(reading)
+            self.finish(None if self.controller.paused else reading)
 
 
 class Inputs:
     """Lazily subdivide only inputs with a declared legal minimum."""
 
-    def __init__(self, inputs, memory, estimate, label):
+    def __init__(self, inputs, job, estimate, label, result_key):
+        self.routes = job.routes
+        self.result_key = result_key
         self.source = iter(inputs)
-        self.memory = memory
+        self.memory = job.memory
         self.automatic = estimate is None
-        self.estimate = estimate or memory.estimate
+        self.estimate = estimate
         self.label = label
         self.pending = []
         self.index = 0
@@ -356,11 +542,21 @@ class Inputs:
         """Assign the next delivery index in the coordinator."""
         if value is self:
             return None
-        item = Item(self.index, "", self.estimate(value), value)
+        item = Item(self.index, "", Cost(), value)
+        self.assign(item)
         self.index += 1
         return item
 
-    def fit(self, item, meter):
+    def assign(self, item, force_cpu=False):
+        """Recompute placement and per-route sizing after each split."""
+        item.path = self.routes.cpu if force_cpu else self.routes.choose(item.value)
+        item.cost = (
+            self.memory.estimate(item.value, item.path)
+            if self.automatic
+            else self.estimate(item.value)
+        )
+
+    def fit(self, item, meter, force_cpu=False):
         """Revisit an unadmitted descriptor when headroom changes."""
         limit = self.memory.capacity()
         while isinstance(item.value, Part) and not item.cost.fits(limit):
@@ -372,7 +568,7 @@ class Inputs:
             self.memory.splits += 1
             if meter.total is not None:
                 meter.total += 1
-            item.cost = self.estimate(item.value)
+            self.assign(item, force_cpu)
             item.label = ""
         if not item.label:
             item.label = (
@@ -396,6 +592,11 @@ def run(  # pylint: disable=too-many-locals
     total=None,
     initializer=None,
     initargs=(),
+    result_key=None,
+    placement=None,
+    control=None,
+    external=None,
+    timeout=None,
 ):
     """Yield completed results. Estimate peak live bytes per input, including outputs."""
     if hasattr(_worker, "writer"):
@@ -413,7 +614,13 @@ def run(  # pylint: disable=too-many-locals
         interval,
         budget,
         (initializer, initargs),
+        AdmissionControl(control, external, timeout, width, window),
+        placement,
     )
+    if isinstance(inputs, Inbox):
+        job.inbox = inputs
+    elif isinstance(streaming, Inbox):
+        job.inbox = streaming
     with (directory / "job.json").open("x", encoding="utf8") as stream:
         stream.write("{}")
     print(f"gateburner status {directory}", file=sys.stderr)
@@ -422,15 +629,18 @@ def run(  # pylint: disable=too-many-locals
     try:
         with threadpool_limits(1), job.stack, tqdm(total=total) as meter:
             yield from job.execute(
-                Inputs(inputs, job.memory, estimate, label),
-                window,
+                Inputs(inputs, job, estimate, label, result_key),
                 ordered,
                 meter,
-                streaming,
+                job.reader(streaming or job.inbox is not None),
             )
     except BaseException as exc:
         job.publish(
-            "cancelled" if isinstance(exc, GeneratorExit) else "failed",
+            (
+                "cancelled"
+                if isinstance(exc, (GeneratorExit, CancelledError))
+                else "failed"
+            ),
             f"{type(exc).__name__}: {exc}",
         )
         raise

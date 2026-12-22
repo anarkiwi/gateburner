@@ -2,7 +2,7 @@
 
 Start with one command that consumes a representative input and produces a result you can compare. Keep the old command as the reference. Move scheduling, then data movement, then computation. Run the comparison after each change. A successful migration preserves the decisions downstream code makes, including which records it discards.
 
-For timing-sensitive sources, start with [concurrent recording and analysis](#analyze-completed-work-while-recording-continues). For a staged conversion, see the [worked example](#worked-port-from-whole-files-to-bounded-transforms) and [remaining gaps](#where-a-mechanical-port-stops).
+For timing-sensitive sources, start with [concurrent recording and analysis](#analyze-completed-work-while-recording-continues). For a staged conversion, see the [worked example](#worked-port-from-whole-files-to-bounded-transforms) and [migration boundaries](#check-the-migration-boundary).
 
 ## Choose the smallest useful change
 
@@ -13,10 +13,10 @@ For timing-sensitive sources, start with [concurrent recording and analysis](#an
 | One independent result per small input | Iterate over `gb.each(fn, jobs)` | It yields input/result pairs in completion order |
 | One large file dominates elapsed time | Partition logical work inside each file, then use `gb.run` | Global offsets, overlap, state and end-of-file rules |
 | A decoder feeds transforms, inference or scoring | Use one stage per change of device, ownership or concurrency | Stable arrays between workers and compact final results |
-| Data-dependent follow-up work or global selection | Use separate bounded runs with an explicit barrier or an application scheduler | Priority, termination, deduplication and global ranking |
+| Data-dependent follow-up work or global selection | Use `gb.scatter` for finite expansion and `gb.reduce_run` for a barrier | Priority, termination, deduplication and global ranking |
 | Stateful live stream, training loop or native runtime | Move offline preparation, replay and evaluation first | Keep the original clock, state transitions and resource owner |
 
-Executor replacement adds telemetry. It leaves submission volume under application control. Replace lists of futures with bounded iteration. Only `gb.run` applies stage policies and admission. It yields **results only**. Include the identity in each result if the consumer needs it.
+Executor replacement adds telemetry. It leaves submission volume under application control. Replace lists of futures with bounded iteration. Only `gb.run` applies stage policies and admission. By default it yields results only. Supply `result_key=lambda part: part.source` to receive identity/result pairs without sending metadata through a compute stage.
 
 ## Establish the contract
 
@@ -68,24 +68,23 @@ def read(part):
                        count=length, offset=first * HOP * BYTES)
     if data.size != length:
         raise EOFError(part.source)
-    return part.source, data
+    return data
 
 
 @gb.stage(device="auto", executor="thread", workspace=extra)
-def peaks(item, ctx):
-    path, samples = item
+def peaks(samples, ctx):
     xp = ctx.xp
     data = ctx.asarray(samples)
     frames = xp.lib.stride_tricks.sliding_window_view(data, WIDTH)[::HOP]
     power = ctx.fft.power(xp.ascontiguousarray(frames))
-    return path, ctx.host(xp.argmax(power, axis=1))
+    return ctx.host(xp.argmax(power, axis=1))
 
 
 def histograms(paths, **options):
     totals = {p: np.zeros(WIDTH // 2 + 1, dtype=np.int64) for p in paths}
     parts = gb.partition(totals, length=frame_count, size=2048,
                          minimum=1, sample_bytes=HOP * BYTES)
-    for path, bins in gb.run(parts, read, peaks,
+    for path, bins in gb.run(parts, read, peaks, result_key=lambda p: p.source,
                              label=lambda p: f"{p.source.name} {p.core_range}", **options):
         totals[path] += np.bincount(bins, minlength=len(totals[path]))
     return totals
@@ -100,6 +99,28 @@ Partition **frame numbers** here. A core of `k` frames reads `k * HOP + WIDTH - 
 
 For sample-based kernels, use `alignment` and `overlap`, read `part.read_range`, convert local positions to absolute offsets and filter with `part.owns(offset)`. A partition cycles through up to `active` sources. Even ordered delivery follows that interleaving. A writer requiring contiguous files must group by ID and offset or write disjoint ranges. For millions of files, persist partial aggregates instead of keeping one histogram per file.
 
+## Scale to a corpus of independent files
+
+Stream the manifest once. Pass paths and immutable versions, open each file in its worker and return compact diagnostics. For independent translation or compilation, install the `isolate` extra and pass an importable function as `lift`. The function takes one descriptor and returns a JSON record. Call this adapter under a main guard.
+
+```python
+import gateburner as gb
+
+def sweep(records, lift, database, revision, seconds, workers, window):
+    stage = gb.Stage(lift, timeout=seconds,
+                     on_timeout=lambda item: {"status": "timeout"})
+    with gb.Checkpoint(database) as db:
+        yield from db.run(records, stage, workers=workers, window=window,
+                          key=lambda item: f"{revision}/{item.digest}/{item.path}",
+                          label=lambda item: str(item.path))
+```
+
+Include configuration and toolchain in the revision. A returned timeout record is committed. Omit the handler to propagate timeouts and leave work pending. Handle expected per-file failures inside the worker. Isolation replaces timed-out CPU workers and requires independent jobs without affinity, shared buffers or declared resources. Manage descendant processes separately. Budget compiler threads, temporary files and child memory.
+
+Unbound work stays available to idle workers. There is no private backlog to steal from. A busy affinity owner can be skipped for another ready key inside the window. A window filled by one key still limits concurrency. Interleave keys at the source and pin only stateful stages. No scheduler can redistribute the remainder of a running call. Partition a dominant file before dispatch where the algorithm permits it.
+
+Use a local database with one coordinator. Replay the manifest after interruption. Read `db.items()` for a complete report including earlier commits. Use fixed descriptors for checkpointed work and publish external artifacts idempotently. See [batching, joins and recovery](flow.md).
+
 ## Translate the expensive parts
 
 ### Decide what travels
@@ -112,9 +133,15 @@ A serial producer that reuses storage can feed a CPU process stage declared with
 
 Use `ctx.asarray` once at entry, `ctx.xp` and `ctx.fft` inside, then `ctx.host` once at the last device stage. Specify integer and boolean dtypes explicitly when uploading indices and masks. Strict consecutive CUDA stages reject host buffers and tracked downloads. Put bulky host metadata outside the device chain and rejoin on stable IDs. Preserve transfer and synchronization boundaries when interoperating with a native library.
 
-Declare cached models or coefficients with `@gb.resource(nbytes=...)` and list them in the stage's `resources`. A cache belongs to a worker context. A concurrency limit of one serializes calls but does **not** pin a stage to a particular thread in a shared pool. Keep thread-affine sessions and external service leases with their existing owner. Treat named `ctx.workspace` buffers as borrowed.
+Declare cached models or coefficients with `@gb.resource(nbytes=...)` and list them in the stage's `resources`. A cache belongs to a worker context. A concurrency limit of one serializes calls but does **not** pin a stage to a particular thread in a shared pool. For stable ownership, set `affinity=` on the stage and use a managed context manager as shown in [worker lifetime](lanes.md). Treat named `ctx.workspace` buffers as borrowed.
 
 Use single precision by default. Test edge decisions at large absolute coordinates and at small separations. Preserve integer offsets, subtract a common origin before narrowing where valid, or isolate `precision="double"` in the smallest justified stage. Document a counterexample in its tests. Check thresholds, order and ties as well as numerical tolerance.
+
+### Route using measured costs
+
+For `device="auto"`, use `placement=gb.Placement(weight, samples)` on the run. Measure repeated `(size, cpu_seconds, cuda_seconds)` triples on representative hardware including staging, synchronization and download. Compute size from the original descriptor with `weight`. Gateburner interpolates the difference between median times, clamps beyond the measured range and chooses CPU on ties. A custom placement callback can return `"cpu"` or `"cuda"` directly.
+
+All mixed stages follow the same decision per item. Fixed stages keep their device. Budget both sets of resident resources and keep affinity outside mixed stages. With no usable CUDA backend or an explicit zero GPU budget, automatic stages use CPU. For PyTorch kernels install PyTorch and use `backend="torch"` with tensor operations on `ctx.xp`. Validate CPU and device implementations independently. Run one application process per assigned device for multi-device sharding.
 
 ### Fit the work before dispatch
 
@@ -167,37 +194,44 @@ Measure a capture-only run at the highest supported rate, including rotations, e
 | GPU | Prefer a dedicated device or a supported hardware partition for hard isolation. Reserve encoder surfaces and contexts as well as compute memory. | Restrict device visibility before initialization, bound device bytes, limit CUDA stage concurrency and shorten batches. Use explicit CPU stages or defer analysis if sharing cannot meet capture deadlines. |
 | Storage | Protect sequential writes and free space for the remaining recording. Separate analysis reads or limit their bandwidth. | Queue descriptors on disk, bound read-ahead and write compact results. Defer reads under writer pressure. |
 
-`workers` and `gb.Cost` cap one run. They do not reserve CPUs, VRAM, GPU execution time, codec engines or I/O bandwidth against other processes. A CUDA concurrency limit cannot preempt a launched kernel. The GPU budget does not force `device="auto"` to fall back to CPU. Keep the recorder outside the analysis failure domain.
+`workers` and `gb.Cost` cap one run. They do not reserve CPUs, VRAM, GPU execution time, codec engines or I/O bandwidth against other processes. A CUDA concurrency limit cannot preempt a launched kernel. Keep the recorder outside the analysis failure domain.
 
 ### Control the backlog
 
-While recording, admit **finite waves** of ready descriptors. An application supervisor can use this pattern. Here `grant` contains only the current analysis allowance, `ledger.pending` returns accepted, unacknowledged descriptors, and `analyze` returns the stable result key with its payload.
+Create one inbox and control per live run in the analysis process. Start a supervisor thread to call these hooks from recorder notifications. The manifest is the durable source of accepted descriptors. The inbox is a bounded wake-up path.
 
 ```python
-def run_wave(ledger, grant, analyze):
-    if grant is None:
-        return
-    batch = list(ledger.pending(limit=grant.items))
-    if not batch:
-        return
-    for key, result in gb.run(
-        batch, analyze, workers=grant.workers, window=grant.items,
-        budget=gb.Cost(host=grant.host_bytes, gpu=grant.device_bytes),
-        label=lambda item: item.key,
-    ):
-        ledger.commit_once(key, result)
+import gateburner as gb
+
+feed = gb.Inbox(32)
+control = gb.Control(pressure="awaiting telemetry")
+
+def heartbeat(report):
+    control.capture(free_slots=report.free_slots, rate=report.arrivals_per_second,
+                    drain=report.max_drain_seconds, ttl=report.heartbeat_lifetime,
+                    fault=report.fault, workers=report.protected_workers,
+                    cuda=report.protected_cuda_slots, memory=report.reserved_bytes,
+                    external=report.live_bytes, window=report.analysis_window)
+
+def accepted(segment):
+    return feed.offer(segment)
+
+def finished():
+    control.update()
+    feed.close()
+
+def analyze_live(database, manifest, analyze, key, workers, budget):
+    with gb.Checkpoint(database) as db:
+        yield from db.run(feed, analyze, key=key, control=control,
+                          workers=workers, budget=budget)
+        yield from db.run(manifest(), analyze, key=key,
+                          workers=workers, budget=budget)
 ```
 
-Compute the grant from a common capacity snapshot. For example, if capture owns an exclusive CPU set, count only CPUs in the analysis set and respect its quota. For each memory pool take the smaller of the analysis ceiling and usable capacity after subtracting peak capture demand, unrelated allocations and safety headroom. Avoid subtracting allocations twice from an already reduced free-memory reading. Account for resident analysis resources once. Divide the remaining bytes by the worst-case incremental bytes per item for each constrained resource, round down and take the smallest item limit across resources and the drain-time limit. Skip resources an item never uses.
-
-The supervisor issues a positive grant only on fresh healthy capture telemetry. It wakes on acceptance, pressure changes or capture completion. Limit each wave by **worst-case drain time** as well as memory. A wave recreates pools and worker resources. Use a long-lived application-owned executor for costly startup if you can enforce admission externally. A blocking source with `streaming=True` can overlap reads but cannot retract submitted work. Gateburner currently has no live grant update.
-
-Watch driver sequence gaps and error flags, writer queue occupancy and oldest age, time since last successful write, encoder lag, storage latency and free space. Compare remaining buffer time with detection delay plus worst-case analysis drain and writer recovery time. For a stalled writer, a conservative buffer horizon is free slots divided by peak incoming frames per second. Account separately for byte-limited buffers. A queue at capacity can stall the device reader before a gap is reported.
-
-- **Healthy** — admit another bounded wave while capture advances. Track the oldest accepted result still pending.
-- **Pressure or stale telemetry** — withhold new work immediately. Let the bounded outstanding wave drain. Resume only after verified recovery with enough headroom for another wave. If the drain time cannot be bounded, isolate resources or defer the competing stage entirely.
-- **Capture complete** — verify final flush and integrity, then run the remaining ledger with a larger allowance. Reconcile expected, rejected, committed and missing ranges.
-- **Storage exhaustion forecast** — stop optional analysis writes and alert the recorder owner before the reserve is consumed. For sustained input faster than analysis, provision a finite spool for the session or stop at a safe recording boundary. No queue can absorb an unlimited deficit.
+- Call `accepted` only after durable publication. A false return leaves the segment for reconciliation. Keep the heartbeat independent of analysis and delivery. Call `finished` after final flush and the last notification. Consume the generator through completion.
+- Each heartbeat replaces the entire snapshot. Slot counts are **withheld** from pool capacity. The window caps admitted items. Supply separate `gb.Cost` values for reserved headroom and measured external bytes. Alternatively use a fast run-level `external=lambda: gb.Cost(...)` for other allocations. Avoid counting the same bytes twice.
+- A fault, expired heartbeat or time to fill at or below the heartbeat lifetime plus worst-case drain time pauses admission. Admitted work can drain and resident resources stay allocated. Protect memory before device startup. If drain time has no safe bound, isolate the competing resource.
+- Inspect `job.json` during capture for control state, inbox rejections and queue age. Compare the accepted manifest with committed keys. A permanent `control.cancel()` or run-level `timeout=` requests cooperative termination. Use interruptible I/O and close partially consumed iterators. A blocked native call may still require process supervision.
 
 Validate on the target recorder with capture alone and with concurrent analysis. Induce slow writes, delayed encodes, an analysis crash, lost notifications and a full analysis queue. Require zero additional sequence gaps, error flags and missed deadlines, correct overlap attribution, and identical final results after catch-up. Verify that an analysis result commits before recording ends. Report both recording integrity and time from capture end to final result. An offline replay benchmark cannot establish either guarantee.
 
@@ -226,15 +260,18 @@ Use matching environments and test selectors for the allocation baseline. Exerci
 
 Use fresh private profile directories. Labels, stacks and exceptions can expose data. The scheduler snapshot advances at scheduling transitions. Pool sampling continues independently. Stage occupancy measures completed worker calls. Asynchronous device work may be charged to a later synchronization. Device utilization includes other workloads. See [utilization](utilization.md), [memory planning](workspace.md) and [CUDA counters](gpu.md).
 
-## Where a mechanical port stops
+## Check the migration boundary
 
-| Missing framework capability | Current safe boundary | Test for a future implementation |
+| Pipeline | Mechanical change | Application-owned acceptance test |
 | --- | --- | --- |
-| Capture reservations and live backpressure | Separate recorder and analysis processes, protected resources, accepted segment ledger and finite waves | Withhold grants mid-recording and verify bounded drain, uninterrupted capture and complete catch-up |
-| Keyed state, worker affinity and teardown | Own the state machine, lease and final flush outside the run | Interleave streams, abort a worker and verify exactly one release per lease |
-| Dynamic fan-out, joins and weighted batching | Generate bounded descriptors in the application and use explicit pass barriers | Vary expansion, skew and order while keeping outstanding bytes bounded |
-| Backend negotiation and placement | `auto` checks CuPy availability. Keep existing tensor-only, native, remote or multi-device schedulers where required | Exercise a tensor-only host, small CPU-favorable work and two devices with unequal free memory |
-| Combined accounting for external queues and runtimes | Declare conservative costs, cap each external pool and time the producer and sink independently | Stall a writer and verify bounded host, device and service memory |
-| Durable retries, deadlines and cancellation | Use idempotent outputs, checkpoints and an application supervisor | Kill a worker or stall a read, resume and prove there are no missing or duplicate outputs |
+| Multi-pass spectral analysis | Partition owned frames and reduce each pass before expanding follow-ups | Compare reset boundaries, global peaks and tail frames |
+| Detector triage and truth scoring | Batch by padded bytes and shape, scatter candidates and join by source | Match empty groups, score ties and promotion decisions |
+| Live acquisition | Reserve slots and bytes, checkpoint accepted segments and reconcile the manifest | Verify capture integrity under induced writer stalls |
+| Synthetic dataset generation | Seed by immutable ID and dispatch compatible tensor batches per device | Compare shards across worker counts and restarts |
+| Parameter sweeps | Separate single-precision transforms from justified double-precision stages | Check decisions near numerical boundaries |
+| Independent file translation | Stream descriptors into isolated CPU stages with per-file checkpoints | Replay failures and verify every input has a disposition |
+| Sparse lookup | Deduplicate keys before placement and scatter compact values by inverse index | Match repeated keys and empty queries |
+| Ranked search | Reduce each bounded round before committing the next candidate set | Preserve deterministic priority, stopping rules and proof budget |
+| Service validation | Bound offline matrix jobs and manage leases per worker | Keep live service deadlines and cleanup with the service owner |
 
-Promote a port only after output parity, bounded peak memory under skew, actionable failure profiles and an end-to-end improvement on representative data. Keep a selectable reference path until those checks are repeatable.
+Keep online training, arbitrary dynamic priority queues and hard real-time acquisition under application control. Validate one stage boundary at a time against the original implementation before widening concurrency.

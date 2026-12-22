@@ -73,10 +73,13 @@ class Context:
         ):
             raise TypeError("double precision in single precision stage")
 
+    def _stream(self):
+        return self.xp.cuda.get_current_stream()
+
     def synchronize(self):
         """Explicitly wait for the current device stream."""
         if self.device == "cuda":
-            self.xp.cuda.get_current_stream().synchronize()
+            self._stream().synchronize()
             if self.activity is not None:
                 self.activity["synchronizations"] += 1
 
@@ -145,14 +148,20 @@ class Context:
             result["task"] = self.last
         return result
 
+    def _empty(self, shape, dtype):
+        return self.xp.empty(shape, dtype)
+
+    def _dtype(self, dtype):
+        return self.xp.dtype(self.real if dtype is None else dtype)
+
     def workspace(self, shape, dtype=None, *, name="default"):
         """Borrow uninitialized contiguous storage until the next use of this name."""
         shape = (shape,) if isinstance(shape, int) else tuple(shape)
-        dtype = self.xp.dtype(self.real if dtype is None else dtype)
+        dtype = self._dtype(dtype)
         self._precision(dtype)
         buffer = self._buffers.get(name)
         if buffer is None or buffer.dtype != dtype or buffer.shape != shape:
             self._buffers.pop(name, None)
             del buffer
-            buffer = self._buffers[name] = self.xp.empty(shape, dtype)
+            buffer = self._buffers[name] = self._empty(shape, dtype)
         return buffer
