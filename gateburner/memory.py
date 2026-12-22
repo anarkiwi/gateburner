@@ -150,6 +150,7 @@ class Admission:
         self.device = device
         self.interval = interval
         self.free = self.headroom()
+        self.estimators = ()
         self.budget = budget or self.free
         self.refresh_at = time.monotonic() + interval
         self.workers = {}
@@ -180,6 +181,9 @@ class Admission:
 
     def reserve(self, stages, stats, width):
         """Account for every declared model once per compatible worker."""
+        self.estimators = tuple(
+            (s.device, s.workspace) for s in stages if s.workspace is not None
+        )
         pools = {}
         for spec, row in zip(stages, stats):
             kind = row["pool"]
@@ -242,8 +246,14 @@ class Admission:
         """Account for a device copy on heterogeneous paths."""
         base = footprint(value)
         if self.device:
-            return Cost(base.host, base.gpu + base.host)
-        return base
+            base = Cost(base.host, base.gpu + base.host)
+        extra = Cost()
+        for device, estimate in self.estimators:
+            size = estimate(value)
+            if not isinstance(size, Cost):
+                size = Cost(gpu=size) if device == "cuda" else Cost(size)
+            extra = extra.peak(size)
+        return base + extra
 
     def admit(self, item, active, automatic):
         """Use observed peaks as a concurrency brake, never as a hard size proof."""

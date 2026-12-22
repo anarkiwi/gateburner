@@ -3,6 +3,17 @@
 from importlib import import_module
 
 
+def utilization(api, device):
+    """Query device-wide activity where supported by the driver."""
+    try:
+        rates = api.nvmlDeviceGetUtilizationRates(device)
+    except (AttributeError, api.NVMLError):
+        return {}
+    if isinstance(rates.gpu, int) and isinstance(rates.memory, int):
+        return dict(gpu_pct=rates.gpu, memory_io_pct=rates.memory)
+    return {}
+
+
 class Devices:
     """Hold one NVML reference per profiler, if available."""
 
@@ -31,6 +42,7 @@ class Devices:
                 allocations = api.nvmlDeviceGetComputeRunningProcesses(device)
                 cards.append(
                     dict(
+                        **utilization(api, device),
                         index=index,
                         used=info.used,
                         total=info.total,

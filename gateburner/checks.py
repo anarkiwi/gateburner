@@ -63,6 +63,7 @@ def verify(tests, trace, baseline):
         ],
         env=dict(
             os.environ,
+            GATEBURNER_AUDIT="1",
             PYSAYME_TRACE_MEMORY="1",
             PYSAYME_TRACE_OUTPUT=str(trace.absolute()),
         ),
