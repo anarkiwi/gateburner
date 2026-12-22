@@ -261,9 +261,13 @@ def __getattr__(name):
     from importlib import import_module  # pylint: disable=import-outside-toplevel
 
     for module, names in (
+        ("placement", ("Placement",)),
+        ("control", ("Control", "Inbox")),
+        ("flow", ("batches", "scatter", "reduce_run", "Checkpoint")),
         ("pipeline", ("Stage", "stage", "run")),
         ("memory", ("Cost", "resource", "footprint")),
         ("work", ("Part", "partition")),
+        ("tensors", ("TensorContext",)),
         ("backend", ("Context",)),
     ):
         if name in names:

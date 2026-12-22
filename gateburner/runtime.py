@@ -8,6 +8,8 @@ import os
 import sys
 from weakref import ref
 
+from .tensors import downloading
+
 _LIBRARIES = {
     "numpy",
     "scipy",
@@ -145,6 +147,7 @@ def _torch_mode(watch):
                     ("aten::_fft", "aten::convolution", "aten::_to_copy")
                 )
                 and not result.is_cuda
+                and not downloading.get()
             ):
                 raise RuntimeError(f"CPU tensor operation {name}")
             return result
