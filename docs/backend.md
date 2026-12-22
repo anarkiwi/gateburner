@@ -17,19 +17,8 @@ Keep one context per worker. Auto selects CUDA if CuPy detects a device. Request
 
 ## Consumer CI
 
-Install the dev extra. Pass only accelerated, single-precision modules to the policy checker. Keep intentional CPU or double-precision reference kernels in separate files.
-
-```sh
-python -m gateburner.checks detector/spectrum.py
-python -m gateburner.checks detector/spectrum.py --test tests/test_spectrum.py
-```
-
-The static gate detects explicit NumPy and SciPy FFT references and named double array types via common import aliases. It does not resolve dynamic calls, scoped alias shadowing, dtype strings, inferred widths or device transfers.
-
-For the second command configure PySayMe roots, trace-memory and trace-output in pyproject.toml as in Gateburner. Set trace-output to `build/trace.jsonl` or pass the same path with `--trace`. Include direct CPU kernel and consumer tests for behaviour probes. Repeat `--test` for additional selectors. The command checks behaviour and vectorization, runs pytest traces and probes, and collects Memray facts twice. Save `build/kernel-allocations.jsonl` from the baseline revision outside the output directory and pass its path via `--baseline` to gate regressions under identical inputs and environment. See [efficiency checks](efficiency.md) for instrumentation limits.
-
-For CUDA context stages the worker profile includes cumulative bytes uploaded
-through `ctx.asarray` and downloaded through `ctx.host` for that context.
-The process-wide CuPy default pool reports live and reserved bytes after the
-stage call. These counters exclude direct CuPy calls outside the context,
-other allocators and temporary peaks between samples.
+Use [stage checks](checks.md) with the dev extra. For a module consisting
+entirely of single-precision accelerated code, `gateburner check detector/spectrum.py`
+checks explicit CPU FFT and wide type references throughout the file. Omit file
+arguments for stage discovery and PySayMe. Use [GPU counters](gpu.md) to
+inspect live device activity.

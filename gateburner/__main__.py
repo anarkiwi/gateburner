@@ -4,8 +4,11 @@ import argparse
 import json
 import os
 import signal
+import sys
 import time
 from pathlib import Path
+
+from . import checks
 
 
 def dump(directory, row):
@@ -109,6 +112,17 @@ def inspect_job(args, parser):
         print(json.dumps(dict(job, pools=pools)))
         return
     print(job["status"], "reserved bytes", job["reserved"], "budget", job["budget"])
+    if "observed_peak" in job:
+        print(
+            "retained",
+            job["retained"],
+            "observed peak",
+            job["observed_peak"],
+            "free",
+            job["free"],
+            "splits",
+            job["splits"],
+        )
     print("buffered", job["buffered"], job["blocked"], job["error"] or "")
     for row in job["stages"]:
         print(
@@ -158,7 +172,11 @@ def show(state, command):
 
 def main():
     """Inspect snapshots without importing the application."""
-    parser = argparse.ArgumentParser()
+    if sys.argv[1:2] == ["check"]:
+        return checks.main(sys.argv[2:])
+    parser = argparse.ArgumentParser(
+        epilog="Use gateburner check --help for development gates."
+    )
     parser.add_argument(
         "command", choices=["status", "stack", "workers", "memory", "explain"]
     )

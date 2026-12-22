@@ -48,3 +48,6 @@ addopts = "--no-pysayme"
 concurrency = ["multiprocessing", "thread"]
 parallel = true
 source = ["gateburner"]
+
+[tool.gateburner]
+tests = ["tests/test_spectrum.py::test_spectrum[False]"]
