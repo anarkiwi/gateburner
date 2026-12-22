@@ -1,0 +1,169 @@
+"""Parent-side sampling of process pools on Linux."""
+
+import json
+import socket
+import threading
+import time
+from logging import getLogger
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+import psutil
+
+from .gpu import Devices
+
+
+def memory(root=Path("/sys/fs/cgroup")):
+    """Read visible cgroup v2 counters, which may include unrelated jobs."""
+    try:
+        events = (root / "memory.events").read_text(encoding="ascii").split()
+        limit = (root / "memory.max").read_text(encoding="ascii").strip()
+        return dict(
+            current=int((root / "memory.current").read_text(encoding="ascii")),
+            limit=None if limit == "max" else int(limit),
+            oom_kill=int(events[events.index("oom_kill") + 1]),
+        )
+    except (OSError, ValueError, IndexError):
+        return {}
+
+
+def sample(row, now):
+    """Retain the last known work and peak even after an abrupt exit."""
+    try:
+        process = psutil.Process(row["pid"])
+        if process.create_time() != row["born"] or not process.is_running():
+            raise psutil.NoSuchProcess(process.pid)
+        with process.oneshot():
+            row["status"] = process.status()
+            if row["status"] == psutil.STATUS_ZOMBIE:
+                raise psutil.NoSuchProcess(process.pid)
+            cpu = process.cpu_times()
+            used = cpu.user + cpu.system
+            if "sampled" in row and now > row["sampled"]:
+                row["cpu_pct"] = round(
+                    100 * (used - row["cpu"]) / (now - row["sampled"]), 1
+                )
+            row.update(sampled=now, cpu=used, rss=process.memory_info().rss)
+            row["peak"] = max(row.get("peak", 0), row["rss"])
+        row["children"] = {}
+    except psutil.Error as exc:
+        row["status"] = type(exc).__name__
+
+
+def descendants(owner, rows):
+    """Associate decoder and other helper costs in one process-tree scan."""
+    if not rows:
+        return
+    parents = {}
+    for process in owner.children(recursive=True):
+        try:
+            parents[process.pid] = (process.ppid(), process)
+        except psutil.Error:
+            continue
+    for pid, (parent, process) in parents.items():
+        if pid in rows:
+            continue
+        seen = set()
+        while parent in parents and parent not in rows and parent not in seen:
+            seen.add(parent)
+            parent = parents[parent][0]
+        if parent in rows and "children" in rows[parent]:
+            try:
+                rows[parent]["children"][pid] = [
+                    process.name(),
+                    process.memory_info().rss,
+                ]
+            except psutil.Error:
+                continue
+
+
+class Profile:
+    """Drain task events independently of futures and sample on a fixed cadence."""
+
+    def __init__(self, directory, interval):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.path = self.directory / "status.json"
+        with self.path.open("x", encoding="utf8") as stream:
+            stream.write("{}")
+        self.interval = interval
+        self.initial = memory()
+        self.devices = Devices()
+        self.rows = {}
+        self.owner = psutil.Process()
+        self.state = dict(submitted=0, completed=0, failed=0, workers=self.rows)
+        self.reader, self.writer = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def event(self, message):
+        """Apply one atomic worker message."""
+        pid = message.pop("pid")
+        row = self.rows.setdefault(pid, {"pid": pid})
+        if message.get("high_water", 0) > row.get("high_water", 0):
+            row["peak_task"] = row.get("label")
+        row.update(message)
+        if message.get("phase") in ("done", "failed"):
+            self.state["completed"] += 1
+            if message["phase"] == "failed":
+                self.state["failed"] += 1
+                self.state["last_error"] = {"pid": pid, **message}
+
+    def publish(self, history, finished):
+        """Atomically replace the snapshot and retain a bounded history."""
+        now = time.time()
+        for row in self.rows.values():
+            sample(row, now)
+        descendants(self.owner, self.rows)
+        group = memory()
+        if group and self.initial:
+            group["kills_since_start"] = group["oom_kill"] - self.initial["oom_kill"]
+        self.state.update(
+            time=now,
+            finished=finished,
+            cgroup=group,
+            coordinator={"pid": self.owner.pid, "rss": self.owner.memory_info().rss},
+            gpu=self.devices.snapshot(),
+        )
+        data = json.dumps(self.state)
+        temp = self.path.with_suffix(".tmp")
+        temp.write_text(data, encoding="utf8")
+        temp.replace(self.path)
+        history.emit(getLogger().makeRecord("profile", 20, "", 0, data, (), None))
+
+    def run(self):
+        """Keep sampling even with no worker events."""
+        history = RotatingFileHandler(
+            self.directory / "samples.jsonl",
+            maxBytes=4 << 20,
+            backupCount=1,
+            delay=True,
+        )
+        deadline = 0
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.publish(history, False)
+                    deadline = time.monotonic() + self.interval
+                    continue
+                self.reader.settimeout(remaining)
+                try:
+                    data = self.reader.recv(65536)
+                except TimeoutError:
+                    continue
+                if not data:
+                    self.publish(history, True)
+                    return
+                self.event(json.loads(data))
+        finally:
+            self.reader.close()
+            history.close()
+            self.devices.close()
+
+    def close(self, wait=True):
+        """Drain worker messages before publishing final status."""
+        self.writer.close()
+        if wait:
+            self.thread.join()
