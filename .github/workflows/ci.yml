@@ -1,5 +1,5 @@
 name: CI
-on: [push, pull_request]
+on: [push, pull_request, workflow_call]
 permissions:
   contents: read
 jobs:
@@ -15,9 +15,25 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -e '.[test]'
       - run: black --check gateburner tests examples
-      - run: pylint gateburner tests/test_profile.py tests/test_each.py tests/test_spectrum.py examples/spectrum.py
+      - run: pylint gateburner tests/test_pipeline.py tests/test_backend.py tests/test_profile.py tests/test_each.py tests/test_spectrum.py examples/spectrum.py
       - run: pysayme check --behaviour --vectorize
       - run: pytest -n auto --cov=gateburner --cov-report=term-missing --cov-fail-under=86
       - run: bash tools/efficiency.sh ${BASE:+"$BASE"}
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+  distributions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install build twine
+      - run: bash tools/distributions.sh
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'release'
+        with:
+          name: distributions
+          path: build/distributions/*
+          if-no-files-found: error

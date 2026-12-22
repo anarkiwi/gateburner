@@ -1,14 +1,27 @@
 # Gateburner
 
-Linux thread and process pools with live worker diagnostics, bounded incremental scheduling and optional NVIDIA memory telemetry. Requires Python 3.12+.
+Bounded Linux pipelines for Python 3.12+ with CPU pools, optional CUDA execution, shared array handoff and live diagnostics.
 
 ```sh
-python -m pip install -e '.[gpu]'
-python -m examples.replay ARCHIVE PROFILE --jobs 4
+python -m pip install -e '.[dsp,gpu]'
 gateburner status PROFILE
+gateburner explain PROFILE
 gateburner stack PROFILE PID
 ```
 
-The example requires Syncsummoner. Use a fresh profile directory per run. For CPU-only installation omit the GPU extra.
+```python
+import gateburner as gb
 
-See [integration and troubleshooting](docs/profiling.md) and [PySayMe checks](docs/efficiency.md).
+@gb.stage(device="auto")
+def spectrum(samples, ctx):
+    return ctx.host(ctx.fft.power(samples))
+
+if __name__ == "__main__":
+    for power in gb.run([[1, 0, 1, 0]], spectrum, ordered=True):
+        print(power)
+```
+
+Install the appropriate CuPy build for CUDA. The GPU extra enables NVML telemetry.
+Use a fresh profile directory for each run.
+
+[Pipeline API](docs/pipeline.md) · [Kernel development](docs/backend.md) · [Profiling](docs/profiling.md) · [PySayMe](docs/efficiency.md) · [Releases](docs/release.md)
