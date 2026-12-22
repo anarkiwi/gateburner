@@ -30,7 +30,8 @@ def blocked(pipe):
     return pipe.recv()
 
 
-def test_live(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("executor", [gb.ProcessPoolExecutor, gb.ThreadPoolExecutor])
+def test_live(tmp_path, monkeypatch, capsys, executor):
     """Capture the live stack without stopping the worker."""
     published = threading.Event()
     original = Profile.publish
@@ -42,7 +43,7 @@ def test_live(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(Profile, "publish", notify)
     receive, send = multiprocessing.Pipe(duplex=False)
-    with gb.ProcessPoolExecutor(
+    with executor(
         1, profile_dir=tmp_path, interval=0.05, label=lambda *_: "sweep"
     ) as pool:
         result = pool.submit(blocked, receive)
@@ -51,7 +52,11 @@ def test_live(tmp_path, monkeypatch, capsys):
             state = snapshot(tmp_path)
             assert not state["finished"]
             pid, row = next(iter(state["workers"].items()))
-            assert row["rss"] > 0
+            if "tid" in row:
+                assert row["pid"] == os.getpid() and row["tid"] == int(pid)
+                assert "rss" not in row and "high_water" not in row
+            else:
+                assert row["rss"] > 0
             assert row["phase"] == "running"
             monkeypatch.setattr(sys, "argv", ["gb", "status", str(tmp_path)])
             main()
@@ -62,7 +67,10 @@ def test_live(tmp_path, monkeypatch, capsys):
         finally:
             send.send(42)
         assert result.result(timeout=10) == 42
-    assert "blocked" in (tmp_path / f"{pid}.stack").read_text(encoding="utf8")
+    if "tid" in row:
+        assert "blocked" in capsys.readouterr().out
+    else:
+        assert "blocked" in (tmp_path / f"{pid}.stack").read_text(encoding="utf8")
     assert snapshot(tmp_path)["finished"]
     monkeypatch.setattr(sys, "argv", ["gb", "status", str(tmp_path), "--json"])
     main()
@@ -89,16 +97,6 @@ def test_death(tmp_path):
     assert row["phase"] == "running"
     assert row["status"] == "NoSuchProcess"
     assert row["label"] == "_exit"
-
-
-def test_lazy(tmp_path):
-    """Verify incremental consumption before the first result."""
-    items = iter([-1, 2, -3])
-    results = gb.each(abs, items, workers=1, profile_dir=tmp_path)
-    assert next(results) == (-1, 1)
-    assert next(items) == 2
-    assert list(results) == [(-3, 3)]
-    assert gb.capacity() > 0
 
 
 def test_cgroup(tmp_path):

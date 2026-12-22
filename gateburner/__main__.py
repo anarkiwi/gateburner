@@ -10,6 +10,9 @@ from pathlib import Path
 
 def dump(directory, row):
     """Signal only a live worker still holding the registered stack file."""
+    if "tid" in row:
+        print("\n".join(row.get("stack", [])))
+        return
     pid = row["pid"]
     target = directory / f"{pid}.stack"
     handle = os.pidfd_open(pid)
@@ -20,6 +23,22 @@ def dump(directory, row):
     finally:
         os.close(handle)
     print(f"Stack requested in {target}")
+
+
+def resources(row):
+    """Show memory once per process and identify thread samples by TID."""
+    if "tid" in row:
+        return ("TID", row["tid"], *row.get("stack", [])[:1])
+    return (
+        "RSS MiB",
+        row.get("rss", 0) >> 20,
+        "peak MiB",
+        max(row.get("peak", 0), row.get("high_water", 0)) >> 20,
+        "peak task",
+        row.get("peak_task", "-"),
+        "helpers",
+        row.get("children", {}),
+    )
 
 
 def report(state):
@@ -62,14 +81,7 @@ def report(state):
             f"{end-row['started']:.1f}s",
             "CPU%",
             row.get("cpu_pct", "-"),
-            "RSS MiB",
-            row.get("rss", 0) >> 20,
-            "peak MiB",
-            max(row.get("peak", 0), row.get("high_water", 0)) >> 20,
-            "peak task",
-            row.get("peak_task", "-"),
-            "helpers",
-            row.get("children", {}),
+            *resources(row),
         )
         if row.get("detail"):
             print("  ", row["detail"], f"{now-row['updated']:.1f}s ago")

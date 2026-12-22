@@ -2,6 +2,7 @@
 
 import json
 import socket
+import sys
 import threading
 import time
 from logging import getLogger
@@ -27,6 +28,32 @@ def memory(root=Path("/sys/fs/cgroup")):
         return {}
 
 
+def update_cpu(row, now, used):
+    """Account CPU seconds between successive samples of one worker."""
+    if "sampled" in row and now > row["sampled"]:
+        row["cpu_pct"] = round(100 * (used - row["cpu"]) / (now - row["sampled"]), 1)
+    row.update(sampled=now, cpu=used)
+
+
+def sample_threads(owner, rows, now):
+    """Report CPU per thread and capture Python call sites without retaining frames."""
+    usage = {item.id: item.user_time + item.system_time for item in owner.threads()}
+    frames = sys._current_frames()  # pylint: disable=protected-access
+    for tid, row in rows.items():
+        frame = frames.get(row["ident"])
+        if tid not in usage or frame is None:
+            row["status"] = "exited"
+            continue
+        update_cpu(row, now, usage[tid])
+        row["status"] = "active"
+        stack = []
+        while frame is not None:
+            code = frame.f_code
+            stack.append(f"{code.co_filename}:{frame.f_lineno} {code.co_name}")
+            frame = frame.f_back
+        row["stack"] = stack
+
+
 def sample(row, now):
     """Retain the last known work and peak even after an abrupt exit."""
     try:
@@ -39,11 +66,8 @@ def sample(row, now):
                 raise psutil.NoSuchProcess(process.pid)
             cpu = process.cpu_times()
             used = cpu.user + cpu.system
-            if "sampled" in row and now > row["sampled"]:
-                row["cpu_pct"] = round(
-                    100 * (used - row["cpu"]) / (now - row["sampled"]), 1
-                )
-            row.update(sampled=now, cpu=used, rss=process.memory_info().rss)
+            update_cpu(row, now, used)
+            row["rss"] = process.memory_info().rss
             row["peak"] = max(row.get("peak", 0), row["rss"])
         row["children"] = {}
     except psutil.Error as exc:
@@ -100,7 +124,7 @@ class Profile:
     def event(self, message):
         """Apply one atomic worker message."""
         pid = message.pop("pid")
-        row = self.rows.setdefault(pid, {"pid": pid})
+        row = self.rows.setdefault(message.get("tid", pid), {"pid": pid})
         if message.get("high_water", 0) > row.get("high_water", 0):
             row["peak_task"] = row.get("label")
         row.update(message)
@@ -113,9 +137,12 @@ class Profile:
     def publish(self, history, finished):
         """Atomically replace the snapshot and retain a bounded history."""
         now = time.time()
-        for row in self.rows.values():
-            sample(row, now)
-        descendants(self.owner, self.rows)
+        if self.rows and "tid" in next(iter(self.rows.values())):
+            sample_threads(self.owner, self.rows, now)
+        else:
+            for row in self.rows.values():
+                sample(row, now)
+            descendants(self.owner, self.rows)
         group = memory()
         if group and self.initial:
             group["kills_since_start"] = group["oom_kill"] - self.initial["oom_kill"]
