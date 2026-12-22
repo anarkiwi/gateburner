@@ -1,0 +1,274 @@
+"""Array payload estimates, measured peaks and per-worker storage."""
+
+from dataclasses import dataclass
+from functools import wraps
+import math
+import os
+import resource as usage
+import threading
+import time
+
+import psutil
+
+from .profile import memory
+
+
+@dataclass(frozen=True, slots=True)
+class Cost:
+    """Simultaneously live bytes in host and device memory."""
+
+    host: int = 0
+    gpu: int = 0
+
+    def __post_init__(self):
+        if not all(isinstance(n, int) and n >= 0 for n in (self.host, self.gpu)):
+            raise ValueError("expected nonnegative integer bytes")
+
+    def __add__(self, other):
+        return Cost(self.host + other.host, self.gpu + other.gpu)
+
+    def peak(self, other):
+        """Component-wise high-water marks."""
+        return Cost(max(self.host, other.host), max(self.gpu, other.gpu))
+
+    def fits(self, limit):
+        """Check both resources independently."""
+        return self.host <= limit.host and self.gpu <= limit.gpu
+
+    def available(self, used):
+        """Clamp remaining headroom at zero."""
+        return Cost(max(0, self.host - used.host), max(0, self.gpu - used.gpu))
+
+    def fields(self):
+        """JSON representation."""
+        return dict(host=self.host, gpu=self.gpu)
+
+
+def _leaves(value, seen):
+    if type(value) in (int, float, str, bool, complex, type(None)):
+        return
+    if id(value) in seen:
+        return
+    seen.add(id(value))
+    if isinstance(value, (dict, list, tuple)):
+        for child in value.values() if isinstance(value, dict) else value:
+            yield from _leaves(child, seen)
+    else:
+        yield value
+
+
+def footprint(value, *, single=False):
+    """Count distinct array objects without copies and optionally validate output precision."""
+    host = gpu = 0
+    for leaf in _leaves(value, set()):
+        if isinstance(leaf, (bytes, bytearray)):
+            host += len(leaf)
+            continue
+        dtype = getattr(leaf, "dtype", None)
+        if (
+            single
+            and dtype is not None
+            and str(dtype).rsplit(".", 1)[-1]
+            in {"float64", "complex128", "float128", "complex256"}
+        ):
+            raise TypeError("double precision output from single precision stage")
+        size = getattr(leaf, "nbytes", None)
+        if size is None:
+            width = getattr(dtype, "itemsize", None)
+            if width is None:
+                continue
+            size = math.prod(leaf.shape) * width
+        if getattr(leaf, "is_cuda", False) or hasattr(leaf, "__cuda_array_interface__"):
+            gpu += int(size)
+        else:
+            host += int(size)
+    return Cost(host, gpu)
+
+
+def resource(*, device="auto", nbytes=0):
+    """Cache a factory once per worker context, with optional persistent reservation."""
+    if device not in ("cpu", "cuda", "auto") or nbytes < 0:
+        raise ValueError("invalid resource policy")
+
+    def decorate(factory):
+        @wraps(factory)
+        def cached(ctx):
+            if device not in ("auto", ctx.device):
+                raise ValueError(f"{factory.__name__} requires {device}")
+            if not hasattr(ctx, "resources"):
+                ctx.resources = {}
+            if cached not in ctx.resources:
+                ctx.resources[cached] = factory(ctx)
+            return ctx.resources[cached]
+
+        cached.nbytes = nbytes
+        return cached
+
+    return decorate
+
+
+def retained(contexts):
+    """Total cache footprint for a worker, including models with declared sizes."""
+    total = Cost()
+    for ctx in contexts:
+        held = ctx.retained()
+        for factory, value in getattr(ctx, "resources", {}).items():
+            size = footprint(value)
+            held += max(factory.nbytes, size.host + size.gpu)
+        total += Cost(gpu=held) if ctx.device == "cuda" else Cost(held)
+    return total
+
+
+def host_available():
+    """Headroom inside both physical and visible cgroup limits."""
+    available = psutil.virtual_memory().available
+    group = memory()
+    if group.get("limit") is not None:
+        available = min(available, max(0, group["limit"] - group["current"]))
+    return available
+
+
+def high_water():
+    """Linux peak RSS in bytes."""
+    return usage.getrusage(usage.RUSAGE_SELF).ru_maxrss * 1024
+
+
+def observation(before, output, contexts, gpu_peak):
+    """Attribute RSS growth only in isolated processes."""
+    peak = Cost(max(0, high_water() - before) if before is not None else 0, gpu_peak)
+    return (
+        (os.getpid(), threading.get_native_id()),
+        retained(contexts),
+        peak.peak(output),
+    )
+
+
+class Admission:
+    """Limit simultaneous paths by reservations, observed peaks and free memory."""
+
+    def __init__(self, budget, device, interval):
+        self.device = device
+        self.interval = interval
+        self.free = self.headroom()
+        self.budget = budget or self.free
+        self.refresh_at = time.monotonic() + interval
+        self.workers = {}
+        self.cached = Cost()
+        self.per_slot = {}
+        self.slots = {}
+        self.declared = Cost()
+        self.used = Cost()
+        self.measured = Cost()
+        self.blocked = ""
+        self.splits = 0
+
+    def headroom(self):
+        """Count reusable CuPy pool blocks as available on the selected device."""
+        gpu = 0
+        if self.device is not None:
+            xp = self.device.xp
+            gpu = (
+                xp.cuda.runtime.memGetInfo()[0]
+                + xp.get_default_memory_pool().free_bytes()
+            )
+        return Cost(host_available(), gpu)
+
+    @property
+    def persistent(self):
+        """Retained storage across all workers."""
+        return self.declared + self.cached
+
+    def reserve(self, stages, stats, width):
+        """Account for every declared model once per compatible worker."""
+        pools = {}
+        for spec, row in zip(stages, stats):
+            kind = row["pool"]
+            resources, slots = pools.get(kind, (set(), 0))
+            resources.update((spec.precision, fn) for fn in spec.resources)
+            pools[kind] = (resources, max(slots, min(width, row["limit"])))
+        for kind, (resources, slots) in pools.items():
+            size = sum(fn.nbytes for _, fn in resources)
+            one = Cost(gpu=size) if kind == "cuda" else Cost(size)
+            self.per_slot[kind] = one
+            self.slots[kind] = slots
+
+    def provision(self, cost, rows):
+        """Keep at least one worker per pool and fit replicas beside the first path."""
+        self.declared = sum(self.per_slot.values(), Cost())
+        extra = self.budget.available(self.declared + cost)
+        counts = dict.fromkeys(self.slots, 1)
+        for level in range(1, max(self.slots.values())):
+            for kind, slots in self.slots.items():
+                one = self.per_slot[kind]
+                if level < slots and one.fits(extra):
+                    counts[kind] += 1
+                    extra = extra.available(one)
+                    self.declared += one
+        for row in rows:
+            row["limit"] = min(row["limit"], counts[row["pool"]])
+
+    def observe(self, kind, worker, held, peak):
+        """Account additional cached arrays above the reservation for one replica."""
+        previous = self.workers.get(worker, Cost())
+        self.workers[worker] = held.available(self.per_slot[kind])
+        self.cached = self.cached.available(previous) + self.workers[worker]
+        self.measured = self.measured.peak(peak)
+
+    def state(self):
+        """Expose both estimated and observed costs."""
+        return dict(
+            budget=self.budget.fields(),
+            reserved=self.used.fields(),
+            retained=self.persistent.fields(),
+            free=self.free.fields(),
+            blocked=self.blocked,
+            observed_peak=self.measured.fields(),
+            splits=self.splits,
+        )
+
+    def capacity(self):
+        """Refresh pressure on the sampling cadence, independent of job count."""
+        now = time.monotonic()
+        if now >= self.refresh_at:
+            self.free = self.headroom()
+            self.refresh_at = now + self.interval
+        available = self.budget.available(self.persistent)
+        return Cost(
+            min(self.free.host, available.host),
+            min(self.free.gpu, available.gpu) if self.device else available.gpu,
+        )
+
+    def estimate(self, value):
+        """Account for a device copy on heterogeneous paths."""
+        base = footprint(value)
+        if self.device:
+            return Cost(base.host, base.gpu + base.host)
+        return base
+
+    def admit(self, item, active, automatic):
+        """Use observed peaks as a concurrency brake, never as a hard size proof."""
+        limit = self.capacity()
+        request = item.cost
+        if automatic:
+            peak = self.measured
+            request = request.peak(
+                Cost(min(peak.host, limit.host), min(peak.gpu, limit.gpu))
+            )
+        total = self.used + request
+        if not total.fits(limit) or not self.persistent.fits(self.budget):
+            kind = (
+                "host"
+                if total.host > limit.host or self.persistent.host > self.budget.host
+                else "gpu"
+            )
+            self.blocked = (
+                f"{item.label} needs {getattr(request,kind)} {kind} bytes, "
+                f"available {getattr(limit,kind)} after persistent reservations"
+            )
+            if not active:
+                raise MemoryError(self.blocked)
+            return False
+        self.blocked = ""
+        item.cost = request
+        self.used = total
+        return True

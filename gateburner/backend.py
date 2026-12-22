@@ -3,6 +3,8 @@
 from functools import cached_property
 from importlib import import_module
 
+from .instrument import measure
+
 
 def resolve_device(device):
     """Resolve the current CUDA device without initializing CPU libraries."""
@@ -51,6 +53,32 @@ class Context:
         self._buffers = {}
         self.uploaded = 0
         self.downloaded = 0
+        self.activity: dict | None = None
+        self.last = None
+        self.strict = False
+
+    def measure(self, strict=True, max_allocated=None):
+        """Measure CUDA allocations, transfers and synchronizations for one stage."""
+        return measure(self, strict, max_allocated)
+
+    def retained(self):
+        """Count borrowed workspace bytes held by the worker."""
+        return sum(buffer.nbytes for buffer in self._buffers.values())
+
+    def _precision(self, dtype):
+        if (
+            self.strict
+            and self.precision == "single"
+            and self.xp.dtype(dtype).char in "dD"
+        ):
+            raise TypeError("double precision in single precision stage")
+
+    def synchronize(self):
+        """Explicitly wait for the current device stream."""
+        if self.device == "cuda":
+            self.xp.cuda.get_current_stream().synchronize()
+            if self.activity is not None:
+                self.activity["synchronizations"] += 1
 
     @cached_property
     def xp(self):
@@ -82,8 +110,17 @@ class Context:
                 )
             else:
                 dtype = self.real
+        self._precision(dtype)
+        upload = self.device == "cuda" and not hasattr(
+            samples, "__cuda_array_interface__"
+        )
+        if self.activity is not None:
+            if upload and self.strict and self.activity["downloads"]:
+                raise RuntimeError("device round trip after host download")
         result = self.xp.asarray(samples, dtype=dtype)
-        if self.device == "cuda" and not hasattr(samples, "__cuda_array_interface__"):
+        if upload:
+            if self.activity is not None:
+                self.activity["uploads"] += 1
             self.uploaded += result.nbytes
         return result
 
@@ -92,6 +129,9 @@ class Context:
         if self.device == "cpu":
             return self.xp.asarray(array)
         result = self.xp.asnumpy(array)
+        if self.activity is not None:
+            self.activity["downloads"] += 1
+            self.activity["synchronizations"] += 1
         self.downloaded += result.nbytes
         return result
 
@@ -101,12 +141,15 @@ class Context:
         if self.device == "cuda":
             pool = self.xp.get_default_memory_pool()
             result.update(pool_live=pool.used_bytes(), pool_reserved=pool.total_bytes())
+        if self.last is not None:
+            result["task"] = self.last
         return result
 
     def workspace(self, shape, dtype=None, *, name="default"):
         """Borrow uninitialized contiguous storage until the next use of this name."""
         shape = (shape,) if isinstance(shape, int) else tuple(shape)
         dtype = self.xp.dtype(self.real if dtype is None else dtype)
+        self._precision(dtype)
         buffer = self._buffers.get(name)
         if buffer is None or buffer.dtype != dtype or buffer.shape != shape:
             self._buffers.pop(name, None)

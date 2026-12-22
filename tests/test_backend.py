@@ -73,7 +73,7 @@ def test_policy(tmp_path, monkeypatch):
     path.write_text("def kernel(ctx, x): return ctx.fft.power(x)", encoding="utf8")
     calls = []
     monkeypatch.setattr(
-        subprocess, "run", lambda args, check: calls.append((args, check))
+        subprocess, "run", lambda args, check, **_opts: calls.append((args, check))
     )
     monkeypatch.setattr(
         sys,

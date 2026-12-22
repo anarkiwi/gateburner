@@ -1,0 +1,52 @@
+# Stage policy
+
+Install the dev extra. Select representative direct CPU kernel and consumer tests
+for probes. Include spawned tests separately when checking worker traces.
+
+```toml
+[tool.gateburner]
+roots = ["detector"]
+tests = ["tests/test_kernels.py"]
+
+[tool.pysayme]
+roots = ["detector", "tests"]
+trace-memory = true
+trace-output = "build/trace.jsonl"
+trace-tests = true
+```
+
+```sh
+gateburner check --static
+gateburner check
+gateburner check --baseline /baseline/kernel-allocations.jsonl
+```
+
+Static discovery scans decorated stages and directly called same-module helpers.
+It resolves direct imports and simple aliases, flags CPU FFTs under auto or CUDA,
+untracked device transfers, nested pools, common double allocations and dtype
+conversions. Declare reference stages with `device="cpu", precision="double"`.
+The optional device and precision fields under tool.gateburner set static audit
+defaults for unspecified options. They do not change execution policy.
+
+The full check adds PySayMe behaviour, vectorization, repeated computation,
+returned arrays, unused outputs and twice-sampled Memray facts. Supply a
+baseline from the same test selectors and runtime to gate allocation regressions.
+The standalone module mode described in [backend](backend.md) remains available.
+Source checks cannot resolve dynamically loaded code, arbitrary aliasing, every
+dtype promotion, or distinguish every parameterless get method from a transfer.
+Use numerical tests and runtime diagnostics alongside static checks.
+
+Before dispatch, `gb.run` checks source-backed stage functions and declared
+resource factories. A helper decorated with an explicit precision sets the
+precision for its own body. Calling it inline does not switch devices. The
+runtime also rejects wide arrays in nested single-precision outputs and
+device arrays at CPU stage boundaries. Context operations check explicit
+dtype requests. The raw executor APIs do not apply stage policies.
+
+Use `strict=False` on an individual stage only for runtime comparisons.
+This disables runtime policy and per-task CUDA hooks unless a cumulative
+allocation ceiling is requested. Static CI still audits decorated stages.
+Use `max_allocated=bytes_per_task` on a CUDA stage for a CuPy churn limit.
+The CLI enables array tracing automatically for its pytest subprocess.
+The [negative control suite](../tools/negative.sh) exercises PySayMe on
+repeated FFTs, discarded results and increased copy volume.

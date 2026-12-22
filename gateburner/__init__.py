@@ -6,7 +6,7 @@ import json
 import math
 import multiprocessing
 import os
-import resource
+import resource as usage
 import signal
 import sys
 import time
@@ -27,7 +27,7 @@ def _send(**fields):
     if hasattr(_worker, "tid"):
         fields["tid"] = _worker.tid
     elif fields.get("phase") in ("done", "failed"):
-        fields["high_water"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+        fields["high_water"] = usage.getrusage(usage.RUSAGE_SELF).ru_maxrss * 1024
     payload = json.dumps({"pid": os.getpid(), **fields}, ensure_ascii=True)
     try:
         _worker.writer.send(payload.encode())
@@ -261,7 +261,8 @@ def __getattr__(name):
     from importlib import import_module  # pylint: disable=import-outside-toplevel
 
     for module, names in (
-        ("pipeline", ("Stage", "stage", "Cost", "run")),
+        ("pipeline", ("Stage", "stage", "run")),
+        ("memory", ("Cost", "resource", "footprint")),
         ("work", ("Part", "partition")),
         ("backend", ("Context",)),
     ):

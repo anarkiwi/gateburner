@@ -2,7 +2,7 @@
 
 from collections import deque
 from concurrent.futures import wait, FIRST_COMPLETED, ThreadPoolExecutor as Reader
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 import inspect
 import json
@@ -13,13 +13,14 @@ import threading
 import time
 import uuid
 
-import psutil
 from tqdm import tqdm
 from threadpoolctl import threadpool_limits
 
 from . import ProcessPoolExecutor, ThreadPoolExecutor, capacity, _send, _worker
 from .backend import Context
-from .profile import memory
+from .memory import Admission, Cost, footprint, high_water, observation
+from .policy import enforce
+from .work import Part
 from .transport import pack, Shared
 
 _local = threading.local()
@@ -36,8 +37,13 @@ class Stage:
     precision: str = "single"
     shared: bool = False
     context: bool = False
+    resources: tuple = ()
+    strict: bool = True
+    max_allocated: int | None = None
 
     def __post_init__(self):
+        if self.precision not in ("single", "double"):
+            raise ValueError("invalid precision")
         if self.concurrency is not None and self.concurrency < 1:
             raise ValueError("invalid concurrency")
         if self.executor not in ("auto", "thread", "process"):
@@ -57,44 +63,38 @@ def stage(fn=None, **policy):
     return register if fn is None else register(fn)
 
 
-def _invoke(spec, value, snapshot, _label):
+def _invoke(spec, value, snapshot, host_output, _label):
+    before = None if hasattr(_worker, "tid") else high_water()
     if isinstance(value, Shared):
         value = value.load()
-    if spec.context:
-        key = (spec.device, spec.precision)
-        if not hasattr(_local, "contexts"):
-            _local.contexts = {}
-        if key not in _local.contexts:
-            _local.contexts[key] = Context(*key)
-        ctx = _local.contexts[key]
-        try:
-            result = spec.fn(value, ctx)
-        finally:
-            if ctx.device == "cuda":
-                _send(cuda=ctx.metrics())
-    else:
-        result = spec.fn(value)
-    return pack(result) if snapshot else result
-
-
-def _host():
-    available = psutil.virtual_memory().available
-    group = memory()
-    if group.get("limit") is not None:
-        available = min(available, max(0, group["limit"] - group["current"]))
-    return available
-
-
-@dataclass(frozen=True)
-class Cost:
-    """Incremental bytes held from admission through ordered delivery."""
-
-    host: int = 0
-    gpu: int = 0
-
-    def __post_init__(self):
-        if min(self.host, self.gpu) < 0:
-            raise ValueError("negative byte estimate")
+    key = (spec.device, spec.precision)
+    if not hasattr(_local, "contexts"):
+        _local.contexts = {}
+    if key not in _local.contexts:
+        _local.contexts[key] = Context(*key)
+    ctx = _local.contexts[key]
+    for factory in spec.resources:
+        factory(ctx)
+    monitor = (
+        ctx.measure(spec.strict, spec.max_allocated)
+        if spec.strict or spec.max_allocated is not None
+        else nullcontext({})
+    )
+    try:
+        with monitor as activity:
+            result = spec.fn(value, ctx) if spec.context else spec.fn(value)
+            payload = footprint(
+                result, single=spec.strict and spec.precision == "single"
+            )
+            if spec.strict and host_output and payload.gpu:
+                raise TypeError("device array passed to CPU stage, use ctx.host()")
+    finally:
+        if ctx.device == "cuda":
+            _send(cuda=ctx.metrics())
+    metrics = observation(
+        before, payload, _local.contexts.values(), activity.get("peak_bytes", 0)
+    )
+    return (pack(result) if snapshot else result), metrics
 
 
 @dataclass
@@ -115,7 +115,7 @@ class Pipeline:
         self.width = workers
         self.directory = directory
         self.interval = interval
-        self.budget = budget or Cost(_host())
+        accelerator = None
         self.stack = ExitStack()
         self.pools = {}
         self.running = {}
@@ -125,19 +125,19 @@ class Pipeline:
         self.stats = []
         self.stages = []
         self.queues = []
-        self.used = Cost()
-        self.blocked = ""
         for fn in stages:
             spec = fn if isinstance(fn, Stage) else getattr(fn, "gateburner", Stage(fn))
+            if spec.strict:
+                enforce(spec.fn, spec.device, spec.precision)
+                for factory in spec.resources:
+                    enforce(inspect.unwrap(factory), spec.device, spec.precision)
             device = spec.device
             if device != "cpu":
                 ctx = Context(device, spec.precision)
                 device = ctx.device
                 spec = replace(spec, device=device)
-                if device == "cuda" and budget is None:
-                    self.budget = Cost(
-                        self.budget.host, ctx.xp.cuda.runtime.memGetInfo()[0]
-                    )
+                if device == "cuda":
+                    accelerator = ctx
             kind = spec.executor
             if device == "cuda":
                 if kind == "process":
@@ -155,9 +155,14 @@ class Pipeline:
                     pool=kind,
                     active=0,
                     completed=0,
+                    peak_host=0,
+                    peak_gpu=0,
                     limit=spec.concurrency or (1 if kind == "cuda" else workers),
                 )
             )
+
+        self.memory = Admission(budget, accelerator, interval)
+        self.memory.reserve(self.stages, self.stats, workers)
 
     def pool(self, kind):
         """Reuse workers across stages with the same execution model."""
@@ -192,31 +197,13 @@ class Pipeline:
             stages=rows,
             elapsed=elapsed,
             time=time.time(),
-            budget=vars(self.budget),
-            reserved=vars(self.used),
+            **self.memory.state(),
             buffered=len(self.ready),
-            blocked=self.blocked,
             error=error,
         )
         temp = self.directory / "job.tmp"
         temp.write_text(json.dumps(state), encoding="utf8")
         temp.replace(self.directory / "job.json")
-
-    def admit(self, item):
-        """Reserve the entire path to avoid interstage resource deadlocks."""
-        total = Cost(self.used.host + item.cost.host, self.used.gpu + item.cost.gpu)
-        for resource, amount in vars(total).items():
-            if amount > getattr(self.budget, resource):
-                self.blocked = (
-                    f"{item.label} needs {getattr(item.cost,resource)} {resource} bytes"
-                )
-                if not self.running and not any(self.queues) and not self.ready:
-                    raise MemoryError(self.blocked)
-                return False
-        self.blocked = ""
-        self.used = total
-        self.queues[0].append(item)
-        return True
 
     def dispatch(self):
         """Prioritize downstream work and cap combined CPU concurrency."""
@@ -242,7 +229,12 @@ class Pipeline:
                 if spec.shared and not isinstance(item.value, Shared):
                     item.value = pack(item.value)
                 future = pool.submit(
-                    _invoke, spec, item.value, snapshot, f"{row['name']} {item.label}"
+                    _invoke,
+                    spec,
+                    item.value,
+                    snapshot,
+                    i + 1 < len(self.stages) and self.stages[i + 1].device == "cpu",
+                    f"{row['name']} {item.label}",
                 )
                 if not isinstance(item.value, Shared):
                     item.value = None
@@ -259,7 +251,10 @@ class Pipeline:
         for future in done:
             i, item = self.running.pop(future)
             self.stats[i]["active"] -= 1
-            item.value = future.result()
+            item.value, (worker, held, peak) = future.result()
+            self.memory.observe(self.stats[i]["pool"], worker, held, peak)
+            self.stats[i]["peak_host"] = max(self.stats[i]["peak_host"], peak.host)
+            self.stats[i]["peak_gpu"] = max(self.stats[i]["peak_gpu"], peak.gpu)
             self.stats[i]["completed"] += 1
             if i + 1 < len(self.stages):
                 self.queues[i + 1].append(item)
@@ -279,9 +274,7 @@ class Pipeline:
                 item = self.ready.pop(
                     delivered if ordered else next(iter(self.ready), None)
                 )
-                self.used = Cost(
-                    self.used.host - item.cost.host, self.used.gpu - item.cost.gpu
-                )
+                self.memory.used = self.memory.used.available(item.cost)
                 count -= 1
                 delivered += 1
                 meter.update()
@@ -292,18 +285,22 @@ class Pipeline:
                 if pending is None:
                     if reader:
                         if reading is None:
-                            reading = reader.submit(next, source, None)
+                            reading = reader.submit(source.read)
                         if not reading.done():
                             break
-                        pending = reading.result()
+                        pending = source.prepare(reading.result())
                         reading = None
                     else:
-                        pending = next(source, None)
+                        pending = source.prepare(source.read())
                     if pending is None:
                         exhausted = True
                         break
-                if not self.admit(pending):
+                if pending.index == 0:
+                    self.memory.provision(pending.cost, self.stats)
+                pending = source.fit(pending, meter)
+                if not self.memory.admit(pending, count, source.automatic):
                     break
+                self.queues[0].append(pending)
                 count += 1
                 pending = None
             if not count and exhausted:
@@ -313,14 +310,49 @@ class Pipeline:
             self.finish(reading)
 
 
-def _items(inputs, estimate, label):
-    for index, value in enumerate(inputs):
-        yield Item(
-            index,
-            str(label(value))[:400] if label else str(index),
-            estimate(value),
-            value,
-        )
+class Inputs:
+    """Lazily subdivide only inputs with a declared legal minimum."""
+
+    def __init__(self, inputs, memory, estimate, label):
+        self.source = iter(inputs)
+        self.memory = memory
+        self.automatic = estimate is None
+        self.estimate = estimate or memory.estimate
+        self.label = label
+        self.pending = []
+        self.index = 0
+
+    def read(self):
+        """Read at most one source descriptor, possibly in the reader thread."""
+        return self.pending.pop() if self.pending else next(self.source, self)
+
+    def prepare(self, value):
+        """Assign the next delivery index in the coordinator."""
+        if value is self:
+            return None
+        item = Item(self.index, "", self.estimate(value), value)
+        self.index += 1
+        return item
+
+    def fit(self, item, meter):
+        """Revisit an unadmitted descriptor when headroom changes."""
+        limit = self.memory.capacity()
+        while isinstance(item.value, Part) and not item.cost.fits(limit):
+            children = item.value.split()
+            if not children:
+                break
+            item.value, right = children
+            self.pending.append(right)
+            self.memory.splits += 1
+            if meter.total is not None:
+                meter.total += 1
+            item.cost = self.estimate(item.value)
+            item.label = ""
+        if not item.label:
+            item.label = (
+                str(self.label(item.value))[:400] if self.label else str(item.index)
+            )
+        return item
 
 
 def run(  # pylint: disable=too-many-locals
@@ -328,7 +360,7 @@ def run(  # pylint: disable=too-many-locals
     *stages,
     workers=None,
     window=None,
-    estimate=lambda _: Cost(),
+    estimate=None,
     budget=None,
     ordered=False,
     streaming=False,
@@ -364,7 +396,11 @@ def run(  # pylint: disable=too-many-locals
     try:
         with threadpool_limits(1), job.stack, tqdm(total=total) as meter:
             yield from job.execute(
-                _items(inputs, estimate, label), window, ordered, meter, streaming
+                Inputs(inputs, job.memory, estimate, label),
+                window,
+                ordered,
+                meter,
+                streaming,
             )
     except BaseException as exc:
         job.publish(

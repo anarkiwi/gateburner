@@ -74,17 +74,57 @@ children. Process outputs travel through normal futures. Return compact results
 and transfer device outputs explicitly before CPU stages. Ordinary stages must
 return stable objects. Never return borrowed scratch to an asynchronous consumer.
 
+## Persistent worker resources
+
+```python
+@gb.resource(device="auto", nbytes=coefficient_bytes)
+def coefficients(ctx):
+    return ctx.asarray(load_coefficients())
+
+@gb.stage(device="auto", resources=(coefficients,))
+def filter_block(samples, ctx):
+    return ctx.host(ctx.asarray(samples) * coefficients(ctx))
+```
+
+A factory runs once per worker and device/precision context. Calls with the
+same context return the cached value. Declaring resources on the stage lets
+the scheduler reserve storage before loading them. Set nbytes to the model
+footprint for opaque objects. Put transient scratch in `ctx.workspace`.
+Treat cached objects as worker-owned. A process factory must be importable.
+Runtime stage checks are on by default. See [kernel policy](checks.md).
+
 ## Admission and diagnostics
 
-`peak_bytes(item)` returns `gb.Cost(host=..., gpu=...)` with nonnegative byte
-counts for the peak incremental footprint of the complete path, including
-workspace, simultaneous copies, queued planes and the returned value. Reserve
-persistent worker, model and allocator caches separately by subtracting them
-from the configured budget. By default the scheduler samples host availability
-and visible cgroup headroom at startup and queries CUDA free bytes when selected.
-Without an estimate only the item window applies. Reservations control admission,
-not physical allocation. They cannot prevent an underestimated task or another
-process from exhausting memory. An impossible item raises MemoryError.
+Gateburner estimates array payloads from nbytes or shape and element width,
+including nested lists, tuples and dictionaries. A CUDA path also allows
+for upload. File descriptors need a sample width to estimate a read.
+
+```python
+parts = gb.partition(stems, length=sample_count, size=tile, overlap=halo,
+                     alignment=hop, minimum=hop, sample_bytes=8)
+```
+
+Set minimum only for algorithms that support subdivision. If a partition
+exceeds the per-item budget, Gateburner bisects its core on an aligned
+boundary and retains both read halos. Each child yields its own result.
+A final short source tail can be smaller than minimum. With no legal split
+an oversized item raises MemoryError before dispatch. The framework never
+retries a failed kernel with possible side effects.
+
+The scheduler budgets declared replicas alongside the first path and limits
+pool widths to fit. It tracks held resources and scratch, samples host and
+cgroup headroom and queries device free bytes plus reusable CuPy blocks at
+the profiling interval. Later automatic admissions use observed output bytes,
+process RSS high-water growth and per-call CuPy peaks as concurrency limits.
+RSS growth is unavailable per thread. A peak on a different input is not a
+proof of the next item's size. See [GPU counters](gpu.md) for attribution.
+
+Use `estimate=peak_bytes` for a known peak incremental footprint of the full
+path. Return `gb.Cost(host=..., gpu=...)` including temporary allocations,
+copies and queued results. The estimate replaces automatic sizing. A supplied
+budget includes declared resources. Account separately for opaque caches and
+worker startup overhead. Admission cannot guarantee a physical memory bound
+for unobserved temporaries, inaccurate estimates or competing processes.
 
 The default window is twice the worker count. Completed results awaiting ordered
 delivery still occupy their slots and reservations. Keep source items small as

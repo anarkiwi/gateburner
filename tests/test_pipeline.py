@@ -13,7 +13,10 @@ from gateburner.__main__ import main
 @gb.stage(executor="thread", concurrency=1)
 def products(value, ctx):
     """Generate nested protocol 5 inputs."""
-    return {"data": ctx.asarray([value, value + 1]), "empty": np.empty(0)}
+    return {
+        "data": ctx.asarray([value, value + 1]),
+        "empty": np.empty(0, dtype=np.float32),
+    }
 
 
 @gb.stage(shared=True)
@@ -165,5 +168,5 @@ def test_nested(tmp_path):
     def nested(value):
         return list(gb.run([value], abs))
 
-    with pytest.raises(RuntimeError, match="nested pipeline"):
+    with pytest.raises(ValueError, match="nested scheduler"):
         list(gb.run([1], gb.Stage(nested, executor="thread"), profile_dir=tmp_path))
