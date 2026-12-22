@@ -85,3 +85,14 @@ exceptions. Cancelled, unpickleable or interrupted tasks may never complete.
 Normal shutdown also leaves exited PIDs in the final snapshot. Inspect the
 phase alongside the process status. This profiler neither kills nor retries
 tasks.
+
+## Shared-process workers
+
+Use `gateburner.ThreadPoolExecutor` for libraries that release the GIL or
+share a device context. It accepts the same label, interval and profile
+directory options as the process pool. The status report gives each thread's
+Linux TID, CPU use and most recently sampled Python location. Use
+`gateburner stack PROFILE TID` to see the sampled stack, newest frame first.
+The coordinator owns RSS and device allocations for the whole process.
+A thread has no independent memory high-water mark. Sampling in the same
+interpreter can pause while a native call holds the GIL.

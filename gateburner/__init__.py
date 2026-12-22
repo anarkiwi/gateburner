@@ -10,9 +10,9 @@ import resource
 import signal
 import sys
 import time
+import threading
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 
 import psutil
 from threadpoolctl import threadpool_limits
@@ -20,10 +20,14 @@ from tqdm import tqdm
 
 from .profile import Profile
 
-_worker = SimpleNamespace()
+_worker = threading.local()
 
 
 def _send(**fields):
+    if hasattr(_worker, "tid"):
+        fields["tid"] = _worker.tid
+    elif fields.get("phase") in ("done", "failed"):
+        fields["high_water"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
     payload = json.dumps({"pid": os.getpid(), **fields}, ensure_ascii=True)
     try:
         _worker.writer.send(payload.encode())
@@ -46,9 +50,18 @@ def _start(writer, directory, initializer, args):
         initializer(*args)
 
 
+def _start_thread(writer, _directory, initializer, args):
+    _worker.writer = writer.dup()
+    _worker.tid = threading.get_native_id()
+    _send(phase="initializing", ident=threading.get_ident(), started=time.time())
+    if initializer:
+        initializer(*args)
+
+
 def progress(detail):
     """Optionally identify the current substage or last processed range."""
-    _send(detail=str(detail)[:512], updated=time.time())
+    if hasattr(_worker, "writer"):
+        _send(detail=str(detail)[:512], updated=time.time())
 
 
 def _run(fn, args, kwargs, task, label):
@@ -67,7 +80,6 @@ def _run(fn, args, kwargs, task, label):
     except BaseException as exc:
         _send(
             phase="failed",
-            high_water=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
             error=f"{type(exc).__name__}: {exc}"[:1024],
             task=task,
             label=label,
@@ -77,7 +89,6 @@ def _run(fn, args, kwargs, task, label):
     _send(
         phase="done",
         ended=time.time(),
-        high_water=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
     )
     return result
 
@@ -96,28 +107,24 @@ def capacity():
     return width
 
 
-class ProcessPoolExecutor(futures.ProcessPoolExecutor):
-    """Use a fresh profile directory per pool. A label receives fn, args, kwargs."""
+class _Profiled(futures.Executor):
+    """Attach task events and a sampling thread to an executor."""
 
     def __init__(
         self,
-        max_workers=None,
-        mp_context=None,
-        initializer=None,
-        initargs=(),
-        *,
-        max_tasks_per_child=None,
-        profile_dir=None,
-        label=None,
-        interval=1.0,
+        max_workers,
+        profile_dir,
+        label,
+        interval,
+        initializer,
+        initargs,
+        start,
+        **options,
     ):
-        if not math.isfinite(interval) or interval <= 0:
-            raise ValueError("interval must be positive and finite")
-        context = mp_context or multiprocessing.get_context("spawn")
-        if context.get_start_method() == "fork":
-            raise ValueError("use spawn or forkserver for threaded profiling")
         if initializer is not None and not callable(initializer):
             raise TypeError("initializer must be callable")
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError("interval must be positive and finite")
         directory = Path(
             profile_dir or Path(".gateburner") / uuid.uuid4().hex
         ).absolute()
@@ -127,10 +134,9 @@ class ProcessPoolExecutor(futures.ProcessPoolExecutor):
         try:
             super().__init__(
                 capacity() if max_workers is None else max_workers,
-                mp_context=context,
-                initializer=_start,
+                initializer=start,
                 initargs=(self.profile.writer, directory, initializer, initargs),
-                max_tasks_per_child=max_tasks_per_child,
+                **options,
             )
         except BaseException:
             self.profile.close()
@@ -154,6 +160,63 @@ class ProcessPoolExecutor(futures.ProcessPoolExecutor):
         """Flush final diagnostics after workers exit."""
         super().shutdown(wait=wait, cancel_futures=cancel_futures)
         self.profile.close(wait)
+
+
+class ThreadPoolExecutor(_Profiled, futures.ThreadPoolExecutor):
+    """Share application state and report individual Linux thread IDs."""
+
+    def __init__(
+        self,
+        max_workers=None,
+        thread_name_prefix="",
+        initializer=None,
+        initargs=(),
+        *,
+        profile_dir=None,
+        label=None,
+        interval=1.0,
+    ):
+        super().__init__(
+            max_workers,
+            profile_dir,
+            label,
+            interval,
+            initializer,
+            initargs,
+            _start_thread,
+            thread_name_prefix=thread_name_prefix,
+        )
+
+
+class ProcessPoolExecutor(_Profiled, futures.ProcessPoolExecutor):
+    """Use a fresh profile directory per pool. A label receives fn, args, kwargs."""
+
+    def __init__(
+        self,
+        max_workers=None,
+        mp_context=None,
+        initializer=None,
+        initargs=(),
+        *,
+        max_tasks_per_child=None,
+        profile_dir=None,
+        label=None,
+        interval=1.0,
+    ):
+        context = mp_context or multiprocessing.get_context("spawn")
+        if context.get_start_method() == "fork":
+            raise ValueError("use spawn or forkserver for threaded profiling")
+        super().__init__(
+            max_workers,
+            profile_dir,
+            label,
+            interval,
+            initializer,
+            initargs,
+            _start,
+            mp_context=context,
+            max_tasks_per_child=max_tasks_per_child,
+        )
 
 
 def each(fn, jobs, *, workers=None, total=None, **options):
