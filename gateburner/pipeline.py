@@ -1,6 +1,5 @@
 """Bounded linear stages with lifetime reservations and lazy worker contexts."""
 
-from collections import deque
 from concurrent.futures import wait, FIRST_COMPLETED, ThreadPoolExecutor as Reader
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
@@ -20,6 +19,8 @@ from . import ProcessPoolExecutor, ThreadPoolExecutor, capacity, _send, _worker
 from .backend import Context
 from .memory import Admission, Cost, footprint, high_water, observation
 from .policy import enforce
+from .runtime import audit
+from .utilization import StageQueue, timed
 from .work import Part
 from .transport import pack, Shared
 
@@ -40,6 +41,7 @@ class Stage:
     resources: tuple = ()
     strict: bool = True
     max_allocated: int | None = None
+    workspace: object = None
 
     def __post_init__(self):
         if self.precision not in ("single", "double"):
@@ -63,7 +65,7 @@ def stage(fn=None, **policy):
     return register if fn is None else register(fn)
 
 
-def _invoke(spec, value, snapshot, host_output, _label):
+def _invoke(spec, value, snapshot, next_device, _label):
     before = None if hasattr(_worker, "tid") else high_water()
     if isinstance(value, Shared):
         value = value.load()
@@ -82,11 +84,18 @@ def _invoke(spec, value, snapshot, host_output, _label):
     )
     try:
         with monitor as activity:
-            result = spec.fn(value, ctx) if spec.context else spec.fn(value)
+            with audit(spec.device, spec.precision) if spec.strict else nullcontext():
+                result = spec.fn(value, ctx) if spec.context else spec.fn(value)
             payload = footprint(
                 result, single=spec.strict and spec.precision == "single"
             )
-            if spec.strict and host_output and payload.gpu:
+            if (
+                spec.strict
+                and spec.device == next_device == "cuda"
+                and (payload.host or activity.get("downloads"))
+            ):
+                raise TypeError("host transfer between CUDA stages")
+            if spec.strict and next_device == "cpu" and payload.gpu:
                 raise TypeError("device array passed to CPU stage, use ctx.host()")
     finally:
         if ctx.device == "cuda":
@@ -148,7 +157,7 @@ class Pipeline:
             if spec.shared and kind != "process":
                 raise ValueError("shared input requires a process")
             self.stages.append(spec)
-            self.queues.append(deque())
+            self.queues.append(StageQueue())
             self.stats.append(
                 dict(
                     name=getattr(spec.fn, "__name__", type(spec.fn).__name__),
@@ -163,6 +172,10 @@ class Pipeline:
 
         self.memory = Admission(budget, accelerator, interval)
         self.memory.reserve(self.stages, self.stats, workers)
+        self.stages = [
+            replace(spec, workspace=None) if spec.workspace is not None else spec
+            for spec in self.stages
+        ]
 
     def pool(self, kind):
         """Reuse workers across stages with the same execution model."""
@@ -189,7 +202,12 @@ class Pipeline:
         self.next_sample = now + self.interval
         elapsed = now - self.started
         rows = [
-            dict(row, queued=len(q), rate=row["completed"] / elapsed)
+            dict(
+                row,
+                queued=len(q),
+                rate=row["completed"] / elapsed,
+                **q.metrics(elapsed, row["limit"]),
+            )
             for row, q in zip(self.stats, self.queues)
         ]
         state = dict(
@@ -226,14 +244,22 @@ class Pipeline:
                     and i + 1 < len(self.stages)
                     and self.stages[i + 1].shared
                 )
+                if (
+                    i == 0
+                    and spec.strict
+                    and spec.device == "cpu"
+                    and footprint(item.value).gpu
+                ):
+                    raise TypeError("device input passed to CPU stage")
                 if spec.shared and not isinstance(item.value, Shared):
                     item.value = pack(item.value)
                 future = pool.submit(
+                    timed,
                     _invoke,
                     spec,
                     item.value,
                     snapshot,
-                    i + 1 < len(self.stages) and self.stages[i + 1].device == "cpu",
+                    self.stages[i + 1].device if i + 1 < len(self.stages) else None,
                     f"{row['name']} {item.label}",
                 )
                 if not isinstance(item.value, Shared):
@@ -251,7 +277,7 @@ class Pipeline:
         for future in done:
             i, item = self.running.pop(future)
             self.stats[i]["active"] -= 1
-            item.value, (worker, held, peak) = future.result()
+            item.value, (worker, held, peak) = self.queues[i].result(future)
             self.memory.observe(self.stats[i]["pool"], worker, held, peak)
             self.stats[i]["peak_host"] = max(self.stats[i]["peak_host"], peak.host)
             self.stats[i]["peak_gpu"] = max(self.stats[i]["peak_gpu"], peak.gpu)

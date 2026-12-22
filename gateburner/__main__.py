@@ -60,7 +60,7 @@ def report(state):
         state["coordinator"]["rss"] >> 20,
     )
     for card in state["gpu"]:
-        print("GPU bytes", card)
+        print("GPU", card)
     group = state["cgroup"]
     if group:
         print(
@@ -84,10 +84,30 @@ def report(state):
             f"{end-row['started']:.1f}s",
             "CPU%",
             row.get("cpu_pct", "-"),
+            "idle",
+            f"{row.get('idle_s',0):.3f}s",
             *resources(row),
         )
         if row.get("detail"):
             print("  ", row["detail"], f"{now-row['updated']:.1f}s ago")
+
+
+def bottlenecks(stages):
+    """Identify candidates by comparing measured queue pressure and occupancy."""
+    pressure = max(stages, key=lambda row: row.get("queue_mean", 0))
+    if pressure.get("queue_mean"):
+        print(
+            "Largest mean queue",
+            pressure["name"],
+            f"{pressure['queue_mean']:.2f} items",
+        )
+    busiest = max(stages, key=lambda row: row.get("busy_pct", 0))
+    if busiest.get("busy_pct"):
+        print(
+            "Highest stage occupancy",
+            busiest["name"],
+            f"{busiest['busy_pct']:.1f}%",
+        )
 
 
 def inspect_job(args, parser):
@@ -124,6 +144,8 @@ def inspect_job(args, parser):
             job["splits"],
         )
     print("buffered", job["buffered"], job["blocked"], job["error"] or "")
+    if args.command == "explain":
+        bottlenecks(job["stages"])
     for row in job["stages"]:
         print(
             row["name"],
@@ -135,6 +157,9 @@ def inspect_job(args, parser):
             "complete",
             row["completed"],
             f"{row['rate']:.2f}/s",
+            f"mean service {1000*row.get('mean_service_s',0):.2f}ms",
+            f"mean wait {1000*row.get('queue_wait_s',0):.2f}ms",
+            f"busy {row.get('busy_pct',0):.1f}%",
         )
     for kind, state in pools.items():
         print(kind)

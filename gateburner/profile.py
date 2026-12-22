@@ -14,6 +14,20 @@ import psutil
 from .gpu import Devices
 
 
+def activity(row, now):
+    """Summarize a worker from the first task, excluding initializer time."""
+    if "first_task" not in row:
+        return
+    if row.get("status") in {"exited", "NoSuchProcess"}:
+        now = max(row.get("sampled", 0), row.get("ended", 0), row["started"])
+    busy = row["served_s"]
+    if row["phase"] == "running":
+        busy += max(0, now - row["started"])
+    elapsed = max(0, now - row["first_task"])
+    row["busy_s"] = busy
+    row["idle_s"] = max(0, elapsed - busy)
+
+
 def memory(root=Path("/sys/fs/cgroup")):
     """Read visible cgroup v2 counters, which may include unrelated jobs."""
     try:
@@ -127,8 +141,12 @@ class Profile:
         row = self.rows.setdefault(message.get("tid", pid), {"pid": pid})
         if message.get("high_water", 0) > row.get("high_water", 0):
             row["peak_task"] = row.get("label")
+        if message.get("phase") == "running":
+            row.setdefault("first_task", message["started"])
+            row.setdefault("served_s", 0.0)
         row.update(message)
         if message.get("phase") in ("done", "failed"):
+            row["served_s"] += max(0, row["ended"] - row["started"])
             self.state["completed"] += 1
             if message["phase"] == "failed":
                 self.state["failed"] += 1
@@ -143,6 +161,8 @@ class Profile:
             for row in self.rows.values():
                 sample(row, now)
             descendants(self.owner, self.rows)
+        for row in self.rows.values():
+            activity(row, now)
         group = memory()
         if group and self.initial:
             group["kills_since_start"] = group["oom_kill"] - self.initial["oom_kill"]

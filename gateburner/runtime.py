@@ -1,0 +1,171 @@
+"""Thread-local development checks for dynamically resolved stage operations."""
+
+from contextlib import contextmanager, nullcontext
+from importlib import import_module
+import dis
+from functools import lru_cache
+import os
+import sys
+from weakref import ref
+
+_LIBRARIES = {
+    "numpy",
+    "scipy",
+    "cupy",
+    "cupyx",
+    "torch",
+    "gateburner",
+    "pysayme",
+    "importlib",
+    "_frozen_importlib",
+    "_frozen_importlib_external",
+}
+_WIDE = {"float64", "complex128", "float128", "complex256"}
+_CONVOLVE = {
+    "convolve",
+    "convolve1d",
+    "fftconvolve",
+    "oaconvolve",
+    "correlate",
+    "correlate1d",
+}
+
+
+def _module(frame):
+    return frame.f_globals.get("__name__", "")
+
+
+def _project(frame):
+    return _module(frame).partition(".")[0] not in _LIBRARIES
+
+
+@lru_cache(maxsize=256)
+def _safe_locals(code):
+    """Avoid CPython 3.12 writing unbound comprehension locals back during tracing."""
+    return (
+        sys.version_info >= (3, 13)
+        or dis.opmap["LOAD_FAST_AND_CLEAR"] not in code.co_code[::2]
+    )
+
+
+def _check(value):
+    if not hasattr(type(value), "dtype"):
+        return
+    if type(value).__module__.partition(".")[0] in {"numpy", "cupy", "torch"}:
+        dtype = getattr(value, "dtype", None)
+        if dtype is not None and str(dtype).rsplit(".", 1)[-1] in _WIDE:
+            raise TypeError(f"wide intermediate {dtype} in single precision stage")
+
+
+class _Watch:
+    def __init__(self, cuda, single):
+        self.cuda = cuda
+        self.single = single
+        self.copies = {}
+
+    def trace(self, frame, event, result):
+        """Inspect Python-visible temporaries after assignments and on return."""
+        if event == "call":
+            return (
+                self.trace
+                if _project(frame)
+                and not frame.f_code.co_filename.startswith(
+                    (sys.prefix + "/", sys.base_prefix + "/")
+                )
+                else None
+            )
+        if event == "return":
+            _check(result)
+        if event in ("line", "return") and _safe_locals(frame.f_code):
+            for value in frame.f_locals.values():
+                _check(value)
+        return self.trace
+
+    def copy(self, source):
+        """Count materializations without extending an array's lifetime."""
+        if type(source).__module__.partition(".")[0] not in {"numpy", "cupy", "torch"}:
+            return
+        key = id(source)
+        if key in self.copies and self.copies[key]() is source:
+            raise RuntimeError("repeated array copy of the same source")
+        try:
+            self.copies[key] = ref(source)
+        except TypeError:
+            return
+
+    def profile(self, frame, event, value):
+        """Follow library calls even when the callee was aliased before tracing."""
+        if event == "c_call" and _project(frame):
+            owner = getattr(value, "__self__", None)
+            name = getattr(value, "__name__", "")
+            if name == "copy":
+                self.copy(owner)
+            if (
+                name
+                in {"get", "set", "cpu", "numpy", "to", "cuda", "item", "synchronize"}
+                and type(owner).__module__.partition(".")[0] in {"cupy", "torch"}
+                and self.cuda
+            ):
+                raise RuntimeError(f"untracked device operation {name}")
+        elif event == "call" and self.cuda:
+            module = _module(frame)
+            name = frame.f_code.co_name
+            if module.startswith(("scipy.", "numpy.")) and (
+                name in _CONVOLVE
+                or (
+                    "fft" in name
+                    and module.startswith(("numpy.fft", "scipy.fft"))
+                    and name not in {"fftshift", "ifftshift", "fftfreq", "rfftfreq"}
+                )
+            ):
+                raise RuntimeError(f"CPU transform {module}.{name}")
+            if module == "cupy" and name == "asnumpy" and _project(frame.f_back):
+                raise RuntimeError("untracked device operation asnumpy")
+
+
+def _torch_mode(watch):
+    if "torch" not in sys.modules:
+        return nullcontext()
+    base = import_module("torch.utils._python_dispatch").TorchDispatchMode
+
+    class Guard(base):
+        """Inspect tensor operations below the public Python API."""
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            del types
+            name = func._schema.name  # pylint: disable=protected-access
+            if name == "aten::clone":
+                watch.copy(args[0])
+            result = func(*args, **(kwargs or {}))
+            if watch.single:
+                _check(result)
+            if (
+                watch.cuda
+                and name.startswith(
+                    ("aten::_fft", "aten::convolution", "aten::_to_copy")
+                )
+                and not result.is_cuda
+            ):
+                raise RuntimeError(f"CPU tensor operation {name}")
+            return result
+
+    return Guard()
+
+
+@contextmanager
+def audit(device, precision):
+    """Enable dynamic kernel checks only in a development run."""
+    if os.getenv("GATEBURNER_AUDIT") != "1":
+        yield
+        return
+    watch = _Watch(device == "cuda", precision == "single")
+    prior_profile, prior_trace = sys.getprofile(), sys.gettrace()
+    with _torch_mode(watch):
+        try:
+            sys.setprofile(watch.profile)
+            if watch.single:
+                sys.settrace(watch.trace)
+            yield
+        finally:
+            sys.setprofile(prior_profile)
+            sys.settrace(prior_trace)

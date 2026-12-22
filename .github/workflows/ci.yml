@@ -15,7 +15,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -e '.[test]'
       - run: black --check gateburner tests examples
-      - run: pylint gateburner tests/test_memory.py tests/test_policy.py tests/test_instrument.py tests/test_pipeline.py tests/test_backend.py tests/test_profile.py tests/test_each.py tests/test_spectrum.py examples/spectrum.py
+      - run: pylint gateburner tests/test_runtime.py tests/test_utilization.py tests/test_workspace.py tests/test_memory.py tests/test_policy.py tests/test_instrument.py tests/test_pipeline.py tests/test_backend.py tests/test_profile.py tests/test_each.py tests/test_spectrum.py examples/spectrum.py
       - run: python -m gateburner check --static
       - run: bash tools/negative.sh
       - run: pysayme check --behaviour --vectorize
