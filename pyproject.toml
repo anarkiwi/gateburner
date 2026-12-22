@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gateburner"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["psutil>=6", "threadpoolctl>=3", "tqdm>=4.66"]
+
+[project.scripts]
+gateburner = "gateburner.__main__:main"
+
+[project.optional-dependencies]
+gpu = ["nvidia-ml-py"]
+test = ["pytest", "pytest-cov>=7", "pytest-xdist", "black", "pylint>=3.3", "pysayme>=0.15"]
+
+[tool.setuptools.packages.find]
+include = ["gateburner*"]
+
+[tool.pysayme]
+roots = ["gateburner"]
+behaviour = true
+
+[tool.pylint.main]
+disable = ["use-dict-literal", "too-many-instance-attributes", "too-many-arguments", "too-many-positional-arguments", "too-few-public-methods"]
+
+[tool.pytest.ini_options]
+addopts = "-p no:pysayme"
+
+[tool.coverage.run]
+concurrency = ["multiprocessing", "thread"]
+parallel = true
+source = ["gateburner"]
