@@ -7,7 +7,7 @@ from itertools import chain, pairwise
 import json
 from operator import index
 import sqlite3
-from threading import Lock
+from threading import RLock
 
 from .pipeline import run
 from .control import Inbox
@@ -93,6 +93,7 @@ class Checkpoint:
     """Durable JSON results for a single coordinator and repeatable source."""
 
     def __init__(self, path):
+        self.lock = RLock()
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute(
@@ -104,15 +105,15 @@ class Checkpoint:
         return self
 
     def __exit__(self, *_exc):
-        self.db.close()
+        with self.lock:
+            self.db.close()
 
     def __contains__(self, key):
-        return (
-            self.db.execute(
+        with self.lock:
+            row = self.db.execute(
                 "SELECT 1 FROM results WHERE id=?", (_identity(key),)
             ).fetchone()
-            is not None
-        )
+            return row is not None
 
     def pending(self, inputs, key):
         """Filter a replayable descriptor stream by committed ID."""
@@ -123,7 +124,7 @@ class Checkpoint:
     def commit(self, key, result):
         """Commit a JSON record atomically and reject conflicting replays."""
         payload = json.dumps(result, sort_keys=True, allow_nan=False)
-        with self.db:
+        with self.lock, self.db:
             row = self.db.execute(
                 "INSERT INTO results VALUES (?,?) ON CONFLICT(id) DO NOTHING",
                 (_identity(key), payload),
@@ -139,22 +140,25 @@ class Checkpoint:
 
     def items(self):
         """Stream all committed results in first-commit order."""
-        for key, payload in self.db.execute(
-            "SELECT id,payload FROM results ORDER BY rowid"
-        ):
-            yield key, json.loads(payload)
+        with self.lock:
+            cursor = self.db.execute("SELECT id,payload FROM results ORDER BY rowid")
+        while True:
+            with self.lock:
+                row = cursor.fetchone()
+            if row is None:
+                return
+            yield row[0], json.loads(row[1])
 
     def run(self, inputs, *stages, key, **options):
         """Yield newly committed pairs. Replay the source on restart."""
         if isinstance(inputs, Inbox):
             options["streaming"] = inputs
         ids = set()
-        lock = Lock()
 
         def pending():
             for item in inputs:
                 identity = _identity(key(item))
-                with lock:
+                with self.lock:
                     if identity in ids or identity in self:
                         continue
                     ids.add(identity)
@@ -162,7 +166,7 @@ class Checkpoint:
 
         with closing(run(pending(), *stages, result_key=key, **options)) as results:
             for identity, value in results:
-                with lock:
+                with self.lock:
                     ids.remove(identity)
                     committed = self.commit(identity, value)
                 if committed:

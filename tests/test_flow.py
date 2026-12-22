@@ -188,3 +188,26 @@ def test_lazy_scatter(tmp_path):
             profile_dir=tmp_path,
         )
     ) == [("3", 3)]
+
+
+def test_live_reads(tmp_path):
+    """Read committed IDs during concurrent streaming lookups and replay."""
+    with Checkpoint(tmp_path / "live.db") as db:
+        records = range(128)
+        with closing(
+            db.run(
+                (*records, *records),
+                Stage(abs, executor="thread"),
+                key=str,
+                streaming=True,
+                workers=2,
+                window=4,
+                profile_dir=tmp_path / "live",
+            )
+        ) as results:
+            seen = {}
+            for key, result in results:
+                assert key in db and key not in seen
+                seen[key] = result
+                assert dict(db.items()) == seen
+        assert seen == {str(i): i for i in records}
