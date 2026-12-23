@@ -30,7 +30,7 @@ def bindings(body, outer):
         elif isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name):
-                    names[target.id] = _key(node.value, names)
+                    names[target.id] = _key(node.value, names) or target.id
     return names
 
 

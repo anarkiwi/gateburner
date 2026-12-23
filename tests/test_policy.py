@@ -273,3 +273,14 @@ def test_nested_dsp_device():
     with dsp_scope("cuda"), pytest.raises(RuntimeError, match="cannot change device"):
         with gb.DSP("cpu").scope():
             pass
+
+
+def test_dynamic_array_namespace(tmp_path):
+    """A dynamically selected array namespace remains subject to the signal policy."""
+    path = tmp_path / "dynamic.py"
+    path.write_text(
+        "xp = backend.namespace(x)\nwide = xp.complex128\nxp.zeros(16)\n"
+        "xp.zeros(16, dtype=xp.float32)\n",
+        encoding="utf8",
+    )
+    assert len(list(policy.dsp_violations(path))) == 2
