@@ -241,3 +241,15 @@ def test_fill_precision(tmp_path):
         encoding="utf8",
     )
     assert len(list(policy.dsp_violations(path))) == 2
+
+
+def test_dsp_draws(tmp_path):
+    """Calibration noise must be generated at signal precision."""
+    path = tmp_path / "draws.py"
+    path.write_text(
+        "import numpy as np\nrng = np.random.default_rng(0)\n"
+        "rng.uniform()\nrng.standard_normal(8)\nnp.random.normal(size=8)\n"
+        "rng.standard_normal(8, dtype=np.float32)\n",
+        encoding="utf8",
+    )
+    assert len(list(policy.dsp_violations(path))) == 3

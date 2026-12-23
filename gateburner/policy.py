@@ -98,9 +98,22 @@ def _violation(call, key, names, device, precision, strict, dsp):
     return _precision(call, key, names, module, op) if precision != "double" else None
 
 
+def _random_draw(call, module, op):
+    if op not in {"normal", "uniform", "standard_normal", "random"}:
+        return False
+    owner = ast.unparse(call.func).rpartition(".")[0]
+    return (
+        module == "numpy.random" or "rng" in owner.split(".") or "default_rng(" in owner
+    )
+
+
 def _precision(call, key, names, module, op):
     array_module = module in {"numpy", "cupy", "xp"} or module.endswith(".xp")
     slot = _DEFAULTS.get(op) if array_module else None
+    if _random_draw(call, module, op):
+        if op in {"normal", "uniform"}:
+            return "implicit double random draw"
+        slot = 1
     if array_module and op == "full":
         fill = next((kw.value for kw in call.keywords if kw.arg == "fill_value"), None)
         if len(call.args) > 1:
