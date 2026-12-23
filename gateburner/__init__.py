@@ -263,8 +263,9 @@ def __getattr__(name):
     for module, names in (
         ("placement", ("Placement",)),
         ("control", ("Control", "Inbox")),
-        ("flow", ("batches", "scatter", "reduce_run", "Checkpoint")),
+        ("flow", ("batches", "follow", "scatter", "reduce_run", "Checkpoint")),
         ("pipeline", ("Stage", "stage", "run")),
+        ("session", ("Session",)),
         ("memory", ("Cost", "resource", "footprint")),
         ("work", ("Part", "partition")),
         ("tensors", ("TensorContext",)),

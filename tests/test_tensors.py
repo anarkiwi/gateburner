@@ -42,3 +42,38 @@ def test_tensor(device, tmp_path, monkeypatch):
                 ctx.asarray(data)
     if device == "cuda":
         assert ctx.uploaded == ctx.downloaded == 16
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_resident_fft(device):
+    """Tensor transforms and shifts stay resident through an inverse transform."""
+    torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    ctx = gb.TensorContext(device)
+    samples = ctx.asarray(np.arange(15).reshape(3, 5))
+    bins = ctx.fft.transform("fft", samples, 6, 1, "ortho")
+    shifted = ctx.fft.shift(bins, (1,))
+    output = ctx.fft.transform(
+        "ifft", ctx.fft.shift(shifted, (1,), inverse=True), norm="ortho"
+    )
+    assert ctx.downloaded == 0
+    assert output.device == samples.device
+    assert output.dtype == torch.complex64
+    np.testing.assert_allclose(
+        ctx.host(output),
+        np.pad(np.arange(15).reshape(3, 5), ((0, 0), (0, 1))),
+        atol=3e-6,
+    )
+
+
+def test_read_only_input():
+    """A tensor may safely mutate a copy of a read-only source."""
+    pytest.importorskip("torch")
+
+    ctx = gb.TensorContext("cpu", "single")
+    samples = np.arange(4, dtype=np.float32)
+    samples.flags.writeable = False
+    ctx.asarray(samples).zero_()
+    assert samples.tolist() == [0, 1, 2, 3]
+    assert ctx.asarray(samples[::-1]).tolist() == [3, 2, 1, 0]

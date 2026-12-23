@@ -30,6 +30,7 @@ from .control import AdmissionControl, Inbox
 from .memory import Admission, Cost, footprint, high_water, observation
 from .policy import enforce
 from .placement import Routes
+from .session import coordinator
 from .runtime import audit
 from .utilization import StageQueue, timed
 from .work import Part
@@ -110,6 +111,14 @@ def _context(spec, device):
 
 
 def _invoke(spec, value, snapshot, next_device, _label):
+    _worker.in_stage = True
+    try:
+        return _compute(spec, value, snapshot, next_device)
+    finally:
+        _worker.in_stage = False
+
+
+def _compute(spec, value, snapshot, next_device):
     before = None if hasattr(_worker, "tid") else high_water()
     if isinstance(value, Shared):
         value = value.load()
@@ -186,6 +195,7 @@ class Pipeline:
         self.interval = interval
         accelerator = None
         self.stack = ExitStack()
+        self.session = None
         self.pools = {}
         self.running = {}
         self.ready = {}
@@ -273,6 +283,17 @@ class Pipeline:
 
     def pool(self, kind):
         """Reuse workers across stages with the same execution model."""
+        if (
+            kind not in self.pools
+            and self.session
+            and kind != "isolated"
+            and kind not in self.lanes
+        ):
+            pool = self.session.pool(kind)
+            (self.directory / kind).symlink_to(
+                pool.profile.directory, target_is_directory=True
+            )
+            self.pools[kind] = pool
         if kind not in self.pools:
             cls = {"isolated": Isolated, "process": ProcessPoolExecutor}.get(
                 kind, ThreadPoolExecutor
@@ -597,10 +618,16 @@ def run(  # pylint: disable=too-many-locals
     control=None,
     external=None,
     timeout=None,
+    session=None,
+    progress=True,
 ):
     """Yield completed results. Estimate peak live bytes per input, including outputs."""
-    if hasattr(_worker, "writer"):
-        raise RuntimeError("cannot start a nested pipeline inside a worker")
+    coordinator()
+    setup = (initializer, initargs)
+    if session is not None:
+        workers, setup = session.configure(workers, setup)
+        if profile_dir is None:
+            profile_dir = session.directory / f"run-{uuid.uuid4().hex}"
     width = capacity() if workers is None else workers
     window = 2 * width if window is None else window
     if not stages or min(width, window, interval) <= 0 or not math.isfinite(interval):
@@ -613,10 +640,11 @@ def run(  # pylint: disable=too-many-locals
         directory,
         interval,
         budget,
-        (initializer, initargs),
+        setup,
         AdmissionControl(control, external, timeout, width, window),
         placement,
     )
+    job.session = session
     if isinstance(inputs, Inbox):
         job.inbox = inputs
     elif isinstance(streaming, Inbox):
@@ -627,7 +655,12 @@ def run(  # pylint: disable=too-many-locals
     if total is None and hasattr(inputs, "__len__"):
         total = len(inputs)
     try:
-        with threadpool_limits(1), job.stack, tqdm(total=total) as meter:
+        with (
+            threadpool_limits(1),
+            job.stack,
+            session.lease(job) if session else nullcontext(),
+            tqdm(total=total, disable=not progress) as meter,
+        ):
             yield from job.execute(
                 Inputs(inputs, job, estimate, label, result_key),
                 ordered,

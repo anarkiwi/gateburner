@@ -3,7 +3,8 @@
 from collections import deque
 from contextlib import closing
 from functools import reduce
-from itertools import chain, pairwise
+from heapq import heappop, heappush
+from itertools import chain, count, pairwise
 import json
 from operator import index
 import sqlite3
@@ -17,8 +18,8 @@ from .work import Part
 def batches(items, *, limit, weight, max_items=None, group=None):
     """Pack adjacent compatible items under a positive integer weight ceiling."""
     limit = index(limit)
-    count = limit if max_items is None else index(max_items)
-    if min(limit, count) < 1:
+    item_limit = limit if max_items is None else index(max_items)
+    if min(limit, item_limit) < 1:
         raise ValueError("positive batch limits required")
     batch = []
     used = 0
@@ -34,7 +35,7 @@ def batches(items, *, limit, weight, max_items=None, group=None):
         batch.append(item)
         previous = kind
         used += size
-        if used == limit or len(batch) == count:
+        if used == limit or len(batch) == item_limit:
             yield batch
             batch, used = [], 0
     if batch:
@@ -81,6 +82,34 @@ def reduce_run(inputs, *stages, initial, combine, **options):
     """Return one folded result after all stages have shut down."""
     with closing(run(inputs, *stages, **options)) as results:
         return reduce(combine, results, initial)
+
+
+def follow(inputs, *stages, expand, priority, window, **options):
+    """Run a priority frontier. The coordinator expands each result before refilling."""
+    inbox = Inbox(window)
+    ready = []
+    sequence = count()
+    active = 0
+
+    def admit(items):
+        nonlocal active
+        for item in items:
+            heappush(ready, (priority(item), next(sequence), _fixed(item)))
+        while ready and active < window:
+            if not inbox.offer(heappop(ready)[2]):
+                raise RuntimeError("closed work frontier")
+            active += 1
+        if not active:
+            inbox.close()
+
+    admit(inputs)
+    if active:
+        with closing(
+            run(inbox, *stages, result_key=lambda job: job, window=window, **options)
+        ) as results:
+            for item, result in results:
+                active -= 1
+                admit(expand(item, result))
 
 
 def _identity(value):
