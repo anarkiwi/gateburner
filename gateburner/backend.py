@@ -1,9 +1,12 @@
 """Worker-local array namespaces and reusable DSP storage."""
 
+from contextvars import ContextVar
 from functools import cached_property
 from importlib import import_module
 
 from .instrument import measure
+
+active_dsp = ContextVar("active_dsp", default=None)
 
 
 def resolve_device(device):
@@ -43,7 +46,15 @@ class ArrayFFT:
         """Transform resident samples at native precision. For ND transforms pass shape and axes."""
         if name not in TRANSFORMS:
             raise ValueError(f"unknown transform {name!r}")
-        self.context.check_precision(samples.dtype)
+        required = active_dsp.get()
+        if required and (
+            required != self.context.device or self.context.precision != "single"
+        ):
+            raise RuntimeError(f"DSP stage requires single precision FFT on {required}")
+        if required or self.context.dsp:
+            self.context.check_signal(samples)
+        else:
+            self.context.check_precision(samples.dtype)
         if axis is None and not name.endswith("n"):
             axis = -1
         return getattr(self.backend, name)(samples, n, axis, norm, **options)
@@ -66,7 +77,10 @@ class ArrayFFT:
 class Context:
     """Device and precision policy for a single worker."""
 
-    def __init__(self, device="auto", precision="single"):
+    def __init__(self, device="auto", precision="single", *, dsp=False):
+        if (dsp or active_dsp.get()) and precision != "single":
+            raise ValueError("DSP requires single precision")
+        self.dsp = dsp
         if precision not in ("single", "double"):
             raise ValueError("expected single or double")
         self.precision = precision
@@ -86,13 +100,23 @@ class Context:
         """Count borrowed workspace bytes held by the worker."""
         return sum(buffer.nbytes for buffer in self._buffers.values())
 
+    def check_signal(self, samples):
+        """Require native single precision before launching an FFT."""
+        if not isinstance(samples, self.xp.ndarray):
+            raise TypeError(f"expected a resident {self.device} array")
+        if samples.dtype not in (self.xp.float32, self.xp.complex64):
+            raise TypeError("DSP FFT requires float32 or complex64 samples")
+
+    @property
+    def single(self):
+        """Enforce precision across helpers sharing a DSP worker."""
+        return bool(active_dsp.get()) or (
+            (self.strict or self.dsp) and self.precision == "single"
+        )
+
     def check_precision(self, dtype):
         """Enforce the active stage precision without casting its inputs."""
-        if (
-            self.strict
-            and self.precision == "single"
-            and self.xp.dtype(dtype).char in "dD"
-        ):
+        if self.single and self.xp.dtype(dtype).char in "dDgG":
             raise TypeError("double precision in single precision stage")
 
     def _stream(self):

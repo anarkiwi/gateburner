@@ -1,6 +1,7 @@
 """Optional PyTorch runtime without a CuPy dependency."""
 
-from functools import cached_property
+from functools import cached_property, lru_cache
+import os
 from importlib import import_module
 from contextvars import ContextVar
 
@@ -9,28 +10,50 @@ from .backend import ArrayFFT, Context
 downloading = ContextVar("downloading", default=False)
 
 
+@lru_cache(maxsize=1)
+def _available(_pid):
+    """Probe the optional Torch runtime once per process."""
+    try:
+        torch = import_module("torch")
+    except ModuleNotFoundError as error:
+        if error.name != "torch":
+            raise
+        return False
+    return torch.cuda.is_available()
+
+
+def tensor_device(device):
+    """Resolve a host or Torch CUDA device without importing Torch on explicit CPU."""
+    if device == "cpu":
+        return device
+    if device not in ("auto", "cuda"):
+        raise ValueError("expected cpu, cuda or auto")
+    if _available(os.getpid()):
+        return "cuda"
+    if device == "cuda":
+        raise RuntimeError("CUDA requires a GPU-enabled PyTorch installation")
+    return "cpu"
+
+
 class TensorContext(Context):
     """Use the same worker and transfer contract with tensor-native stages."""
 
-    def __init__(self, device="auto", precision="single"):
-        super().__init__("cpu", precision)
-        if device != "cpu" and self.xp.cuda.is_available():
-            self.device = "cuda"
-        elif device == "cuda":
-            raise RuntimeError("CUDA requires a GPU-enabled PyTorch installation")
-        if device not in ("cpu", "auto", "cuda"):
-            raise ValueError("invalid device")
+    def __init__(self, device="auto", precision="single", *, dsp=False):
+        super().__init__("cpu", precision, dsp=dsp)
+        self.device = tensor_device(device)
 
     @cached_property
     def xp(self):
         return import_module("torch")
 
+    def check_signal(self, samples):
+        if not self.xp.is_tensor(samples) or samples.device.type != self.device:
+            raise TypeError(f"expected a resident {self.device} tensor")
+        if samples.dtype not in (self.xp.float32, self.xp.complex64):
+            raise TypeError("DSP FFT requires float32 or complex64 samples")
+
     def check_precision(self, dtype):
-        if (
-            self.strict
-            and self.precision == "single"
-            and dtype in (self.xp.float64, self.xp.complex128)
-        ):
+        if self.single and dtype in (self.xp.float64, self.xp.complex128):
             raise TypeError("double precision in single precision stage")
 
     def asarray(self, samples, dtype=None):

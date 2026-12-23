@@ -2,7 +2,7 @@
 
 import ast
 import inspect
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 
@@ -64,7 +64,7 @@ _WIDE = {
 }
 
 
-def _violation(call, key, names, device, precision):
+def _violation(call, key, names, device, precision, strict, dsp):
     module, _, op = key.rpartition(".")
     if key in {
         "concurrent.futures.ProcessPoolExecutor",
@@ -75,9 +75,15 @@ def _violation(call, key, names, device, precision):
         "gateburner.run",
     }:
         return "nested scheduler"
-    if device != "cpu":
-        if module in {"numpy.fft", "scipy.fft", "scipy.fftpack"}:
-            return "CPU FFT"
+    if (device != "cpu" or dsp) and module in {
+        "numpy.fft",
+        "scipy.fft",
+        "scipy.fftpack",
+    }:
+        return "CPU FFT"
+    if dsp and module in {"torch.fft", "cupy.fft", "cupyx.scipy.fft"}:
+        return "use ctx.fft for DSP transforms"
+    if strict and device != "cpu":
         if key == "cupy.asnumpy" or (
             op in {"get", "cpu"} and not call.args and not call.keywords
         ):
@@ -124,27 +130,36 @@ def _options(node, names):
     return None
 
 
+def _helper(fn, names, device, precision, strict, dsp):
+    options = _options(fn, names) or {}
+    return (
+        fn,
+        device,
+        precision if dsp else options.get("precision", precision),
+        strict,
+        dsp,
+    )
+
+
 def _scan(path, tree, roots):
     helpers = {fn.name: fn for fn in tree.body if isinstance(fn, ast.FunctionDef)}
     outer = bindings(tree.body, {})
     pending = list(roots)
     seen = set()
     while pending:
-        fn, device, precision = pending.pop()
-        if (fn, device, precision) in seen:
+        policy = pending.pop()
+        fn, *settings = policy
+        if policy in seen:
             continue
-        seen.add((fn, device, precision))
+        seen.add(policy)
         names = bindings(fn.body, outer)
         for node in ast.walk(fn):
             if not isinstance(node, ast.Call):
                 continue
             key = _key(node.func, names)
             if key in helpers:
-                options = _options(helpers[key], outer) or {}
-                pending.append(
-                    (helpers[key], device, options.get("precision", precision))
-                )
-            issue = _violation(node, key, names, device, precision)
+                pending.append(_helper(helpers[key], outer, *settings))
+            issue = _violation(node, key, names, *settings)
             if issue:
                 yield f"{path}:{node.lineno}: {issue} ({key})"
 
@@ -159,13 +174,21 @@ def stages(path, device="cpu", precision="single"):
             opts = _options(node, names)
             if opts is not None:
                 roots.append(
-                    (node, opts.get("device", device), opts.get("precision", precision))
+                    (
+                        node,
+                        opts.get("device", device),
+                        opts.get("precision", precision),
+                        opts.get("strict") != "False",
+                        opts.get("dsp") == "True",
+                    )
                 )
     yield from _scan(path, tree, roots)
 
 
-def enforce(fn, device, precision):
+def enforce(fn, device, precision, *, strict=True, dsp=False):
     """Check a source-backed function before launching any workers."""
+    if isinstance(fn, partial):
+        fn = fn.func
     if not inspect.isfunction(fn):
         return
     path = Path(fn.__code__.co_filename)
@@ -174,7 +197,7 @@ def enforce(fn, device, precision):
     tree = _source(path, path.stat().st_mtime_ns)
     line = fn.__code__.co_firstlineno
     roots = [
-        (node, device, precision)
+        (node, device, precision, strict, dsp)
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef)
         and node.name == fn.__name__

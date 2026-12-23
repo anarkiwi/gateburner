@@ -93,3 +93,17 @@ def test_pipeline_audit(monkeypatch, tmp_path):
 def invoke_copy(data):
     """Route copies through a helper chosen at execution time."""
     return invoke(duplicate, data)
+
+
+def test_mixed_audit(monkeypatch):
+    """Dynamic placement and precision remain enforced without transfer limits."""
+    monkeypatch.setenv("GATEBURNER_AUDIT", "1")
+    values = np.arange(4, dtype=np.float32)
+    with audit("cuda", "single", strict=False, dsp=True):
+        duplicate(values)
+    with pytest.raises(RuntimeError, match="CPU transform"):
+        with audit("cuda", "single", strict=False, dsp=True):
+            invoke(fft.rfft, values)
+    with pytest.raises(TypeError, match="wide intermediate"):
+        with audit("cpu", "single", strict=False, dsp=True):
+            promote(values)

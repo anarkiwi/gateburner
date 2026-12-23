@@ -43,9 +43,18 @@ runtime also rejects wide arrays in nested single-precision outputs and
 device arrays at CPU stage boundaries. Context operations check explicit
 dtype requests. The raw executor APIs do not apply stage policies.
 
-Use `strict=False` on an individual stage only for runtime comparisons.
-This disables runtime policy and per-task CUDA hooks unless a cumulative
-allocation ceiling is requested. Static CI still audits decorated stages.
+For mixed host and device code, `gb.DSP().stage(fn, strict=False)` permits
+transfers while retaining the signal precision, FFT routing, source checks
+and optional runtime audit. `gb.Stage(..., dsp=True)` enables the same checks
+for an explicit device. Call transforms through `ctx.fft`. Use
+`signal_output=operator.itemgetter("samples")` for a result containing signal
+arrays alongside wide timestamp or frequency metadata. A selector returns the
+signal leaves, with an empty tuple for a metadata-only result. Memory accounting
+includes the whole result. A selector cannot relax FFT precision or placement.
+
+For stages outside the DSP policy, `strict=False` disables runtime checks and
+per-task CUDA hooks unless a cumulative allocation ceiling is requested.
+Static CI still audits decorated stages.
 Use `max_allocated=bytes_per_task` on a CUDA stage for a CuPy churn limit.
 The CLI enables array tracing automatically for its pytest subprocess.
 The [negative control suite](../tools/negative.sh) exercises PySayMe on

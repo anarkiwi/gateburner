@@ -22,8 +22,8 @@ from tqdm import tqdm
 from threadpoolctl import threadpool_limits
 
 from . import ProcessPoolExecutor, ThreadPoolExecutor, capacity, _send, _worker
-from .backend import Context
-from .tensors import TensorContext
+from .backend import Context, active_dsp
+from .tensors import TensorContext, tensor_device
 from .lanes import Lanes
 from .isolation import Isolated
 from .control import AdmissionControl, Inbox
@@ -58,10 +58,28 @@ class Stage:
     timeout: float | None = None
     on_timeout: object = None
     backend: str = "array"
+    dsp: bool = False
+    signal_output: object = None
+
+    def payload(self, result):
+        """Validate signal arrays while accounting all outputs, including metadata."""
+        single = (self.strict or self.dsp) and self.precision == "single"
+        if single and self.signal_output is not None:
+            footprint(self.signal_output(result), single=True)
+            single = False
+        return footprint(result, single=single)
 
     def __post_init__(self):
         if self.backend not in ("array", "torch"):
             raise ValueError("invalid backend")
+        if self.dsp:
+            if self.precision != "single":
+                raise ValueError("DSP requires single precision")
+            if self.device == "auto":
+                target = tensor_device("auto")
+                object.__setattr__(self, "device", target)
+                if target == "cuda":
+                    object.__setattr__(self, "backend", "torch")
         if self.timeout is not None and (
             not math.isfinite(self.timeout) or self.timeout <= 0
         ):
@@ -99,22 +117,30 @@ def stage(fn=None, **policy):
 
 
 def _validate(spec):
-    if spec.strict:
-        enforce(spec.fn, spec.device, spec.precision)
-        for factory in spec.resources:
-            enforce(inspect.unwrap(factory), spec.device, spec.precision)
+    if spec.strict or spec.dsp:
+        for fn in (spec.fn, *spec.resources):
+            enforce(
+                inspect.unwrap(fn),
+                spec.device,
+                spec.precision,
+                strict=spec.strict,
+                dsp=spec.dsp,
+            )
 
 
 def _context(spec, device):
     cls = TensorContext if spec.backend == "torch" else Context
-    return cls(device, spec.precision)
+    return cls(device, spec.precision, dsp=spec.dsp)
 
 
 def _invoke(spec, value, snapshot, next_device, _label):
     _worker.in_stage = True
+    token = active_dsp.set(spec.device) if spec.dsp else None
     try:
         return _compute(spec, value, snapshot, next_device)
     finally:
+        if token is not None:
+            active_dsp.reset(token)
         _worker.in_stage = False
 
 
@@ -122,14 +148,12 @@ def _compute(spec, value, snapshot, next_device):
     before = None if hasattr(_worker, "tid") else high_water()
     if isinstance(value, Shared):
         value = value.load()
-    key = (spec.device, spec.precision, spec.backend)
+    key = (spec.device, spec.precision, spec.backend, spec.dsp)
     if not hasattr(_local, "contexts"):
         _local.contexts = {}
     if key not in _local.contexts:
         _local.contexts[key] = _context(spec, spec.device)
     ctx = _local.contexts[key]
-    for factory in spec.resources:
-        factory(ctx)
     monitor = (
         ctx.measure(spec.strict, spec.max_allocated)
         if spec.strict or spec.max_allocated is not None
@@ -137,11 +161,11 @@ def _compute(spec, value, snapshot, next_device):
     )
     try:
         with monitor as activity:
-            with audit(spec.device, spec.precision) if spec.strict else nullcontext():
+            with audit(spec.device, spec.precision, strict=spec.strict, dsp=spec.dsp):
+                for factory in spec.resources:
+                    factory(ctx)
                 result = spec.fn(value, ctx) if spec.context else spec.fn(value)
-            payload = footprint(
-                result, single=spec.strict and spec.precision == "single"
-            )
+            payload = spec.payload(result)
             if (
                 spec.strict
                 and spec.device == next_device == "cuda"
@@ -271,6 +295,8 @@ class Pipeline:
                 name=getattr(spec.fn, "__name__", type(spec.fn).__name__),
                 pool=kind,
                 backend=spec.backend,
+                precision=spec.precision,
+                dsp=spec.dsp,
                 device=device,
                 active=0,
                 completed=0,
@@ -432,11 +458,7 @@ class Pipeline:
                     raise
                 self.stats[i]["timeouts"] += 1
                 item.value = self.handlers[i](item.value)
-                peak = footprint(
-                    item.value,
-                    single=self.stages[i].strict
-                    and self.stages[i].precision == "single",
-                )
+                peak = self.stages[i].payload(item.value)
             self.stats[i]["peak_host"] = max(self.stats[i]["peak_host"], peak.host)
             self.stats[i]["peak_gpu"] = max(self.stats[i]["peak_gpu"], peak.gpu)
             self.stats[i]["completed"] += 1
