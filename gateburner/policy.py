@@ -60,6 +60,10 @@ _WIDE = {
     "d",
     "D",
     "longdouble",
+    "float_",
+    "complex_",
+    "float128",
+    "complex256",
     "clongdouble",
 }
 
@@ -107,6 +111,23 @@ def _random_draw(call, module, op):
     )
 
 
+def _floating_literal(node, names):
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, (float, complex))
+    if isinstance(node, ast.UnaryOp):
+        return _floating_literal(node.operand, names)
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return any(_floating_literal(item, names) for item in node.elts)
+    return _key(node, names) in {
+        "numpy.nan",
+        "numpy.inf",
+        "math.inf",
+        "math.nan",
+        "numpy.pi",
+        "math.pi",
+    }
+
+
 def _precision(call, key, names, module, op):
     array_module = module in {"numpy", "cupy", "xp"} or module.endswith(".xp")
     slot = _DEFAULTS.get(op) if array_module else None
@@ -118,24 +139,17 @@ def _precision(call, key, names, module, op):
         fill = next((kw.value for kw in call.keywords if kw.arg == "fill_value"), None)
         if len(call.args) > 1:
             fill = call.args[1]
-        if isinstance(fill, ast.UnaryOp):
-            fill = fill.operand
-        wide = isinstance(fill, ast.Constant) and isinstance(
-            fill.value, (float, complex)
-        )
-        if (
-            len(call.args) > 2
-            or wide
-            or _key(fill, names) in {"numpy.nan", "numpy.inf", "math.inf", "math.nan"}
-        ):
+        if len(call.args) > 2 or _floating_literal(fill, names):
             slot = 2
-    if op == "astype" or key in {"numpy.dtype", "cupy.dtype"}:
-        slot = 0
     if (
-        key in {"numpy.array", "numpy.asarray", "cupy.array", "cupy.asarray"}
-        and len(call.args) > 1
+        op == "astype"
+        or (op == "view" and call.args)
+        or key in {"numpy.dtype", "cupy.dtype"}
     ):
-        slot = 1
+        slot = 0
+    if array_module and op in {"array", "asarray"} and call.args:
+        if len(call.args) > 1 or _floating_literal(call.args[0], names):
+            slot = 1
     dtype = next((kw.value for kw in call.keywords if kw.arg == "dtype"), None)
     if dtype is None and slot is not None and len(call.args) > slot:
         dtype = call.args[slot]

@@ -26,6 +26,8 @@ def dsp_scope(device):
     if active_dsp.get() == device:
         yield
         return
+    if active_dsp.get() is not None:
+        raise RuntimeError("cannot change device inside an active DSP scope")
     token = active_dsp.set(device)
     try:
         with import_module("scipy.fft").set_backend(_UnroutedFFT, only=True):

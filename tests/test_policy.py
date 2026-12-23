@@ -253,3 +253,23 @@ def test_dsp_draws(tmp_path):
         encoding="utf8",
     )
     assert len(list(policy.dsp_violations(path))) == 3
+
+
+def test_implicit_arrays_and_reinterpretation(tmp_path):
+    """Literal tables and reinterpretation cannot introduce wide signals."""
+    path = tmp_path / "tables.py"
+    path.write_text(
+        "import numpy as np\nnp.array([1., -1.])\n"
+        "np.asarray([1j])\nx.view(complex)\nnp.array([1, 2])\n",
+        encoding="utf8",
+    )
+    assert len(list(policy.dsp_violations(path))) == 3
+
+
+def test_nested_dsp_device():
+    """A helper cannot change an active GPU policy to CPU."""
+    from gateburner.backend import dsp_scope  # pylint: disable=import-outside-toplevel
+
+    with dsp_scope("cuda"), pytest.raises(RuntimeError, match="cannot change device"):
+        with gb.DSP("cpu").scope():
+            pass
