@@ -6,6 +6,40 @@ For a borrowed pool, `gb.completed(submit, items, window)` bounds futures and yi
 input/result pairs in completion order. Its submit callback takes one input and
 returns a future. Closing the iterator cancels pending work and drains running work.
 
+## Reusing workers
+
+Use one session for sequential passes that share a process initializer or a device
+context. Consume or close the result iterator before starting the next pass.
+
+```python
+import gateburner as gb
+
+if __name__ == "__main__":
+    with gb.Session(workers=2) as session:
+        for values in ([-1, 2], [-3, 4]):
+            print(list(gb.run(values, abs, ordered=True, session=session)))
+        print(session.profiles)
+```
+
+The session creates separate process, thread and CUDA pools on demand. Configure
+`initializer` and `initargs` on the session for process workers. Runs inherit
+these and the worker count. Conflicting overrides raise `ValueError`. Stage
+limits, window and admission still apply to each run. Affinity, managed resources
+and timeout isolation use run-local executors. A bare executor can coordinate a
+pipeline, but a pipeline stage cannot launch another pipeline.
+
+Each run writes a fresh `job.json` under the session directory or its explicit
+`profile_dir`. Its pool directories link to the cumulative worker profiles in
+`session.profiles`. Set `transient=True` on the session to remove its temporary
+directory on exit. Set `progress=False` on a run when the caller provides a meter.
+
+Between runs, borrow `session.pool("process")`, `session.pool("thread")` or
+`session.pool("cuda")` with `gb.completed` to bound submissions. Finish those
+tasks before resuming pipeline work. The session accepts an optional
+`label(fn, args, kwargs)` for borrowed submissions. If a borrowed executor
+breaks, call `session.discard(kind)` before borrowing it again. Pipeline runs
+drain outstanding futures on failure and retire broken executors automatically.
+
 ## Recording ranges
 
 ```python
@@ -140,3 +174,14 @@ last scheduler transition. Each pool independently samples workers even if the
 scheduler is blocked. Shared host or device memory can appear in multiple pool
 snapshots. Do not sum those readings. Call `gb.progress(detail)` inside long
 operations to identify the last completed range.
+
+For jobs that produce new work, call `follow(roots, stage, expand=children,
+priority=key, window=workers, session=session)`. The coordinator calls
+`children(input, result)` on each completion before filling the vacant slot.
+The lowest key runs first, with arrival order breaking ties. The window bounds
+admitted jobs. The coordinator holds the remaining frontier in memory.
+
+For forward-looking reads use `partition(sources, size=step, overlap=(0, lookahead))`.
+Each pair gives the extra samples before and after the owned core, rounded up to
+the alignment and clipped to the source. A scalar requests the same halo on both
+sides. Splitting a part preserves the directional halos and disjoint ownership.

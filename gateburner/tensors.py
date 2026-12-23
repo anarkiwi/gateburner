@@ -4,7 +4,7 @@ from functools import cached_property
 from importlib import import_module
 from contextvars import ContextVar
 
-from .backend import Context
+from .backend import ArrayFFT, Context
 
 downloading = ContextVar("downloading", default=False)
 
@@ -25,7 +25,7 @@ class TensorContext(Context):
     def xp(self):
         return import_module("torch")
 
-    def _precision(self, dtype):
+    def check_precision(self, dtype):
         if (
             self.strict
             and self.precision == "single"
@@ -47,7 +47,7 @@ class TensorContext(Context):
                 dtype = (
                     torch.complex64 if self.precision == "single" else torch.complex128
                 )
-        self._precision(dtype)
+        self.check_precision(dtype)
         upload = self.device == "cuda" and not getattr(samples, "is_cuda", False)
         if (
             upload
@@ -56,6 +56,11 @@ class TensorContext(Context):
             and self.activity["downloads"]
         ):
             raise RuntimeError("device round trip after host download")
+        flags = getattr(samples, "flags", None)
+        if flags is not None and (
+            not flags.writeable or min(samples.strides, default=0) < 0
+        ):
+            samples = samples.copy()
         result = torch.as_tensor(samples, dtype=dtype, device=self.device)
         if upload:
             self.uploaded += result.nbytes
@@ -95,15 +100,14 @@ class TensorContext(Context):
         return TensorFFT(self)
 
 
-class TensorFFT:
+class TensorFFT(ArrayFFT):
     """Tensor transforms matching the array context."""
 
     def __init__(self, ctx):
-        self.ctx = ctx
+        super().__init__(ctx, ctx.xp.fft)
 
     def power(self, samples, axis=-1):
         """Unnormalized power with one-sided real spectra."""
-        data = self.ctx.asarray(samples)
-        fft = self.ctx.xp.fft
-        transform = fft.fft if data.is_complex() else fft.rfft
-        return transform(data, dim=axis).abs().square()
+        data = self.context.asarray(samples)
+        name = "fft" if data.is_complex() else "rfft"
+        return self.transform(name, data, axis=axis).abs().square()

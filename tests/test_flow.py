@@ -5,7 +5,7 @@ from operator import add
 from threading import Event
 import pytest
 
-from gateburner.flow import Checkpoint, batches, reduce_run, scatter
+from gateburner.flow import Checkpoint, batches, follow, reduce_run, scatter
 from gateburner.pipeline import Stage
 from gateburner.work import partition
 
@@ -211,3 +211,39 @@ def test_live_reads(tmp_path):
                 seen[key] = result
                 assert dict(db.items()) == seen
         assert seen == {str(i): i for i in records}
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_frontier(tmp_path, workers):
+    """A newly available child can outrank an older root. Repeated keys are distinct."""
+    seen = []
+
+    def expand(job, value):
+        seen.append((job, value))
+        return [-1] if value > 1 else []
+
+    follow(
+        [-3, 2, 2],
+        Stage(abs, executor="thread"),
+        window=workers,
+        workers=workers,
+        expand=expand,
+        priority=abs,
+        profile_dir=tmp_path,
+    )
+    assert sorted(seen) == [(-3, 3), (-1, 1), (-1, 1), (-1, 1), (2, 2), (2, 2)]
+    if workers == 1:
+        assert [v for _, v in seen] == [2, 1, 2, 1, 3, 1]
+
+
+def test_directional_halos():
+    """Split children inherit aligned reads without duplicating ownership."""
+    first, last = partition([range(13)], size=8, overlap=(0, 3), alignment=2, minimum=2)
+    assert first.read_range == (0, 12)
+    assert last.read_range == (8, 13)
+    left, right = first.split()
+    assert left.read_range == (0, 8)
+    assert right.read_range == (4, 12)
+    assert right.owns(4) and not left.owns(4)
+    with pytest.raises(ValueError):
+        list(partition([range(1)], size=1, overlap=(-1, 1)))

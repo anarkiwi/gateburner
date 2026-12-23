@@ -13,7 +13,7 @@ class Part:
     read_range: tuple[int, int]
 
     alignment: int = 1
-    halo: int = 0
+    halo: int | tuple[int, int] = 0
     minimum: int | None = None
     sample_bytes: int = 0
 
@@ -36,16 +36,17 @@ class Part:
         if pivot - start < self.minimum:
             return ()
         lo, hi = self.read_range
+        before, after = _sides(self.halo)
         return (
             replace(
                 self,
                 core_range=(start, pivot),
-                read_range=(lo, min(hi, pivot + self.halo)),
+                read_range=(lo, min(hi, pivot + after)),
             ),
             replace(
                 self,
                 core_range=(pivot, end),
-                read_range=(max(lo, pivot - self.halo), hi),
+                read_range=(max(lo, pivot - before), hi),
             ),
         )
 
@@ -54,19 +55,25 @@ class Part:
         return self.core_range[0] <= offset < self.core_range[1]
 
 
+def _sides(overlap):
+    return overlap if isinstance(overlap, tuple) else (overlap, overlap)
+
+
 def _ranges(source, length, size, overlap, alignment, minimum, sample_bytes):
     if length < 0:
         raise ValueError("negative length")
+    before, after = (-(-width // alignment) * alignment for width in _sides(overlap))
+    halo = before if before == after else (before, after)
     for start in range(0, length, size):
         end = min(length, start + size)
-        left = max(0, start - overlap) // alignment * alignment
-        right = (end + overlap + alignment - 1) // alignment * alignment
+        left = max(0, start - before)
+        right = end + after
         yield Part(
             source,
             (start, end),
             (left, min(length, right)),
             alignment,
-            ((overlap + alignment - 1) // alignment) * alignment,
+            halo,
             minimum,
             sample_bytes,
         )
@@ -83,8 +90,14 @@ def partition(
     minimum=None,
     sample_bytes=None,
 ):
-    """Round-robin a bounded set of sources. Supply length in samples."""
-    if size <= 0 or alignment <= 0 or size % alignment or overlap < 0 or active < 1:
+    """Round-robin a bounded set of sources. Overlap is symmetric or a (before, after) pair."""
+    if (
+        size <= 0
+        or alignment <= 0
+        or size % alignment
+        or min(_sides(overlap)) < 0
+        or active < 1
+    ):
         raise ValueError("invalid or misaligned partition geometry")
     if minimum is not None and (minimum < 1 or minimum > size or minimum % alignment):
         raise ValueError("invalid minimum partition size")

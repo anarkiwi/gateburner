@@ -25,18 +25,39 @@ def resolve_device(device):
     return "cpu"
 
 
-class _FFT:
-    def __init__(self, context):
+TRANSFORMS = frozenset(
+    ("fft", "ifft", "rfft", "irfft", "fftn", "ifftn", "rfftn", "irfftn")
+)
+
+
+class ArrayFFT:
+    """Native array and tensor transforms bound to one worker."""
+
+    def __init__(self, context, backend=None):
         self.context = context
-        self.backend = (
+        self.backend = backend or (
             import_module("scipy.fft") if context.device == "cpu" else context.xp.fft
         )
+
+    def transform(self, name, samples, n=None, axis=None, norm=None, **options):
+        """Transform resident samples at native precision. For ND transforms pass shape and axes."""
+        if name not in TRANSFORMS:
+            raise ValueError(f"unknown transform {name!r}")
+        self.context.check_precision(samples.dtype)
+        if axis is None and not name.endswith("n"):
+            axis = -1
+        return getattr(self.backend, name)(samples, n, axis, norm, **options)
+
+    def shift(self, samples, axes=None, *, inverse=False):
+        """Shift the frequency origin on the selected axes."""
+        operation = self.backend.ifftshift if inverse else self.backend.fftshift
+        return operation(samples, axes)
 
     def power(self, samples, axis=-1):
         """Unnormalised power, one-sided for real inputs and two-sided for IQ."""
         data = self.context.asarray(samples)
-        transform = self.backend.fft if data.dtype.kind == "c" else self.backend.rfft
-        bins = transform(data, axis=axis)
+        name = "fft" if data.dtype.kind == "c" else "rfft"
+        bins = self.transform(name, data, axis=axis)
         xp = self.context.xp
         magnitude = xp.abs(bins)
         return xp.square(magnitude, out=magnitude)
@@ -65,7 +86,8 @@ class Context:
         """Count borrowed workspace bytes held by the worker."""
         return sum(buffer.nbytes for buffer in self._buffers.values())
 
-    def _precision(self, dtype):
+    def check_precision(self, dtype):
+        """Enforce the active stage precision without casting its inputs."""
         if (
             self.strict
             and self.precision == "single"
@@ -91,7 +113,7 @@ class Context:
     @cached_property
     def fft(self):
         """FFT operations for this worker."""
-        return _FFT(self)
+        return ArrayFFT(self)
 
     @property
     def real(self):
@@ -113,7 +135,7 @@ class Context:
                 )
             else:
                 dtype = self.real
-        self._precision(dtype)
+        self.check_precision(dtype)
         upload = self.device == "cuda" and not hasattr(
             samples, "__cuda_array_interface__"
         )
@@ -158,7 +180,7 @@ class Context:
         """Borrow uninitialized contiguous storage until the next use of this name."""
         shape = (shape,) if isinstance(shape, int) else tuple(shape)
         dtype = self._dtype(dtype)
-        self._precision(dtype)
+        self.check_precision(dtype)
         buffer = self._buffers.get(name)
         if buffer is None or buffer.dtype != dtype or buffer.shape != shape:
             self._buffers.pop(name, None)

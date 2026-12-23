@@ -93,3 +93,28 @@ def test_policy(tmp_path, monkeypatch):
     assert all(check for _, check in calls)
     assert calls[-1][0][:3] == ["pysayme", "churn", "gate"]
     assert "old.jsonl" in [str(part) for part in calls[-2][0]]
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_native_fft(dtype):
+    """Native precision is retained even with a different workspace precision."""
+    ctx = backend.Context("cpu", "double")
+    samples = np.arange(15).reshape(3, 5).astype(dtype)
+    bins = ctx.fft.transform("fftn", samples, norm="ortho")
+    assert bins.dtype == dtype
+    np.testing.assert_allclose(
+        bins, np.fft.fftn(samples, norm="ortho"), rtol=1e-6, atol=1e-6
+    )
+    shifted = ctx.fft.shift(bins, axes=(0,))
+    np.testing.assert_array_equal(shifted, np.roll(bins, 1, axis=0))
+    np.testing.assert_array_equal(ctx.fft.shift(shifted, (0,), inverse=True), bins)
+
+
+def test_native_fft_policy():
+    """Strict stages reject incompatible samples before the FFT."""
+    ctx = backend.Context("cpu", "single")
+    with ctx.measure():
+        with pytest.raises(TypeError, match="double precision"):
+            ctx.fft.transform("fft", np.ones(8))
+        with pytest.raises(ValueError, match="unknown transform"):
+            ctx.fft.transform("invalid", np.ones(8, dtype=np.float32))
