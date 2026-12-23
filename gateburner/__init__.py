@@ -266,6 +266,7 @@ def __getattr__(name):
         ("flow", ("batches", "follow", "scatter", "reduce_run", "Checkpoint")),
         ("pipeline", ("Stage", "stage", "run")),
         ("session", ("Session",)),
+        ("dsp", ("DSP",)),
         ("memory", ("Cost", "resource", "footprint")),
         ("work", ("Part", "partition")),
         ("tensors", ("TensorContext",)),

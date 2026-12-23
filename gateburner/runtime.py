@@ -60,7 +60,8 @@ def _check(value):
 
 
 class _Watch:
-    def __init__(self, cuda, single):
+    def __init__(self, cuda, single, strict):
+        self.strict = strict
         self.cuda = cuda
         self.single = single
         self.copies = {}
@@ -100,13 +101,14 @@ class _Watch:
         if event == "c_call" and _project(frame):
             owner = getattr(value, "__self__", None)
             name = getattr(value, "__name__", "")
-            if name == "copy":
+            if self.strict and name == "copy":
                 self.copy(owner)
             if (
                 name
                 in {"get", "set", "cpu", "numpy", "to", "cuda", "item", "synchronize"}
                 and type(owner).__module__.partition(".")[0] in {"cupy", "torch"}
                 and self.cuda
+                and self.strict
             ):
                 raise RuntimeError(f"untracked device operation {name}")
         elif event == "call" and self.cuda:
@@ -121,7 +123,12 @@ class _Watch:
                 )
             ):
                 raise RuntimeError(f"CPU transform {module}.{name}")
-            if module == "cupy" and name == "asnumpy" and _project(frame.f_back):
+            if (
+                self.strict
+                and module == "cupy"
+                and name == "asnumpy"
+                and _project(frame.f_back)
+            ):
                 raise RuntimeError("untracked device operation asnumpy")
 
 
@@ -136,19 +143,15 @@ def _torch_mode(watch):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
             del types
             name = func._schema.name  # pylint: disable=protected-access
-            if name == "aten::clone":
+            if watch.strict and name == "aten::clone":
                 watch.copy(args[0])
             result = func(*args, **(kwargs or {}))
             if watch.single:
                 _check(result)
-            if (
-                watch.cuda
-                and name.startswith(
-                    ("aten::_fft", "aten::convolution", "aten::_to_copy")
-                )
-                and not result.is_cuda
-                and not downloading.get()
-            ):
+            guarded = name.startswith(("aten::_fft", "aten::convolution")) or (
+                watch.strict and name.startswith("aten::_to_copy")
+            )
+            if watch.cuda and guarded and not result.is_cuda and not downloading.get():
                 raise RuntimeError(f"CPU tensor operation {name}")
             return result
 
@@ -156,12 +159,12 @@ def _torch_mode(watch):
 
 
 @contextmanager
-def audit(device, precision):
+def audit(device, precision, *, strict=True, dsp=False):
     """Enable dynamic kernel checks only in a development run."""
-    if os.getenv("GATEBURNER_AUDIT") != "1":
+    if not (strict or dsp) or os.getenv("GATEBURNER_AUDIT") != "1":
         yield
         return
-    watch = _Watch(device == "cuda", precision == "single")
+    watch = _Watch(device == "cuda", precision == "single", strict)
     prior_profile, prior_trace = sys.getprofile(), sys.gettrace()
     with _torch_mode(watch):
         try:

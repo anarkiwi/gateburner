@@ -2,7 +2,7 @@
 
 import ast
 import inspect
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 
@@ -30,7 +30,7 @@ def bindings(body, outer):
         elif isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name):
-                    names[target.id] = _key(node.value, names)
+                    names[target.id] = _key(node.value, names) or target.id
     return names
 
 
@@ -60,11 +60,15 @@ _WIDE = {
     "d",
     "D",
     "longdouble",
+    "float_",
+    "complex_",
+    "float128",
+    "complex256",
     "clongdouble",
 }
 
 
-def _violation(call, key, names, device, precision):
+def _violation(call, key, names, device, precision, strict, dsp):
     module, _, op = key.rpartition(".")
     if key in {
         "concurrent.futures.ProcessPoolExecutor",
@@ -75,9 +79,22 @@ def _violation(call, key, names, device, precision):
         "gateburner.run",
     }:
         return "nested scheduler"
-    if device != "cpu":
-        if module in {"numpy.fft", "scipy.fft", "scipy.fftpack"}:
-            return "CPU FFT"
+    if (
+        op not in {"set_backend", "next_fast_len", "fftfreq", "rfftfreq"}
+        and (device != "cpu" or dsp)
+        and module
+        in {
+            "numpy.fft",
+            "scipy.fft",
+            "scipy.fftpack",
+        }
+    ):
+        return "CPU FFT"
+    if dsp and key in {"numpy.interp", "numpy.polyfit", "numpy.linalg.lstsq"}:
+        return "implicit double computation"
+    if dsp and module in {"torch.fft", "cupy.fft", "cupyx.scipy.fft"}:
+        return "use ctx.fft for DSP transforms"
+    if strict and device != "cpu":
         if key == "cupy.asnumpy" or (
             op in {"get", "cpu"} and not call.args and not call.keywords
         ):
@@ -85,16 +102,54 @@ def _violation(call, key, names, device, precision):
     return _precision(call, key, names, module, op) if precision != "double" else None
 
 
+def _random_draw(call, module, op):
+    if op not in {"normal", "uniform", "standard_normal", "random"}:
+        return False
+    owner = ast.unparse(call.func).rpartition(".")[0]
+    return (
+        module == "numpy.random" or "rng" in owner.split(".") or "default_rng(" in owner
+    )
+
+
+def _floating_literal(node, names):
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, (float, complex))
+    if isinstance(node, ast.UnaryOp):
+        return _floating_literal(node.operand, names)
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return any(_floating_literal(item, names) for item in node.elts)
+    return _key(node, names) in {
+        "numpy.nan",
+        "numpy.inf",
+        "math.inf",
+        "math.nan",
+        "numpy.pi",
+        "math.pi",
+    }
+
+
 def _precision(call, key, names, module, op):
     array_module = module in {"numpy", "cupy", "xp"} or module.endswith(".xp")
     slot = _DEFAULTS.get(op) if array_module else None
-    if op == "astype" or key in {"numpy.dtype", "cupy.dtype"}:
-        slot = 0
-    if (
-        key in {"numpy.array", "numpy.asarray", "cupy.array", "cupy.asarray"}
-        and len(call.args) > 1
-    ):
+    if _random_draw(call, module, op):
+        if op in {"normal", "uniform"}:
+            return "implicit double random draw"
         slot = 1
+    if array_module and op == "full":
+        fill = next((kw.value for kw in call.keywords if kw.arg == "fill_value"), None)
+        if len(call.args) > 1:
+            fill = call.args[1]
+        if len(call.args) > 2 or _floating_literal(fill, names):
+            slot = 2
+    if (
+        op == "astype"
+        or (op == "view" and call.args)
+        or key in {"numpy.dtype", "cupy.dtype"}
+    ):
+        slot = 0
+    if array_module and op in {"array", "asarray"} and call.args:
+        if len(call.args) > 1 or _floating_literal(call.args[0], names):
+            slot = 1
     dtype = next((kw.value for kw in call.keywords if kw.arg == "dtype"), None)
     if dtype is None and slot is not None and len(call.args) > slot:
         dtype = call.args[slot]
@@ -124,27 +179,36 @@ def _options(node, names):
     return None
 
 
+def _helper(fn, names, device, precision, strict, dsp):
+    options = _options(fn, names) or {}
+    return (
+        fn,
+        device,
+        precision if dsp else options.get("precision", precision),
+        strict,
+        dsp,
+    )
+
+
 def _scan(path, tree, roots):
     helpers = {fn.name: fn for fn in tree.body if isinstance(fn, ast.FunctionDef)}
     outer = bindings(tree.body, {})
     pending = list(roots)
     seen = set()
     while pending:
-        fn, device, precision = pending.pop()
-        if (fn, device, precision) in seen:
+        policy = pending.pop()
+        fn, *settings = policy
+        if policy in seen:
             continue
-        seen.add((fn, device, precision))
+        seen.add(policy)
         names = bindings(fn.body, outer)
         for node in ast.walk(fn):
             if not isinstance(node, ast.Call):
                 continue
             key = _key(node.func, names)
             if key in helpers:
-                options = _options(helpers[key], outer) or {}
-                pending.append(
-                    (helpers[key], device, options.get("precision", precision))
-                )
-            issue = _violation(node, key, names, device, precision)
+                pending.append(_helper(helpers[key], outer, *settings))
+            issue = _violation(node, key, names, *settings)
             if issue:
                 yield f"{path}:{node.lineno}: {issue} ({key})"
 
@@ -159,13 +223,25 @@ def stages(path, device="cpu", precision="single"):
             opts = _options(node, names)
             if opts is not None:
                 roots.append(
-                    (node, opts.get("device", device), opts.get("precision", precision))
+                    (
+                        node,
+                        opts.get("device", device),
+                        opts.get("precision", precision),
+                        opts.get("strict") != "False",
+                        opts.get("dsp") == "True",
+                    )
                 )
     yield from _scan(path, tree, roots)
 
 
-def enforce(fn, device, precision):
+def enforce(fn, device, precision, *, strict=True, dsp=False):
     """Check a source-backed function before launching any workers."""
+    if isinstance(fn, partial):
+        if dsp:
+            for arg in (*fn.args, *fn.keywords.values()):
+                if inspect.isfunction(arg):
+                    enforce(arg, device, precision, strict=strict, dsp=True)
+        fn = fn.func
     if not inspect.isfunction(fn):
         return
     path = Path(fn.__code__.co_filename)
@@ -174,7 +250,7 @@ def enforce(fn, device, precision):
     tree = _source(path, path.stat().st_mtime_ns)
     line = fn.__code__.co_firstlineno
     roots = [
-        (node, device, precision)
+        (node, device, precision, strict, dsp)
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef)
         and node.name == fn.__name__
@@ -183,3 +259,26 @@ def enforce(fn, device, precision):
     problems = list(_scan(path, tree, roots))
     if problems:
         raise ValueError("\n".join(problems))
+
+
+def dsp_violations(path):
+    """Check every scope of a DSP source file, including initialization and indirect callbacks."""
+    path = Path(path)
+    tree = _source(path, path.stat().st_mtime_ns)
+    outer = bindings(tree.body, {})
+
+    def visit(node, names):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = bindings(node.body, names)
+        if isinstance(node, ast.Call):
+            key = _key(node.func, names)
+            issue = _violation(node, key, names, "auto", "single", False, True)
+            if issue and issue != "nested scheduler":
+                yield f"{path}:{node.lineno}: {issue} ({key})"
+        elif isinstance(node, ast.Attribute) and node.attr in _WIDE:
+            if _key(node.value, names) in {"numpy", "cupy", "torch", "xp"}:
+                yield f"{path}:{node.lineno}: excess precision ({_key(node, names)})"
+        for child in ast.iter_child_nodes(node):
+            yield from visit(child, names)
+
+    yield from visit(tree, outer)

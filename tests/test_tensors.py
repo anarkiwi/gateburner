@@ -50,7 +50,11 @@ def test_resident_fft(device):
     torch = pytest.importorskip("torch")
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    ctx = gb.TensorContext(device)
+    ctx = gb.DSP(device).context(tensor=True)
+    with pytest.raises(TypeError, match="resident"):
+        ctx.fft.transform("fft", np.arange(8, dtype=np.float32))
+    with pytest.raises(TypeError, match="float32"):
+        ctx.fft.transform("fft", torch.ones(8, dtype=torch.float64, device=device))
     samples = ctx.asarray(np.arange(15).reshape(3, 5))
     bins = ctx.fft.transform("fft", samples, 6, 1, "ortho")
     shifted = ctx.fft.shift(bins, (1,))
