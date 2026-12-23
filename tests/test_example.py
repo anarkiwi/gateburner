@@ -20,7 +20,13 @@ from examples.replay import profiled
 class Sweep:
     """In-memory source for an ordered setpoint sweep."""
 
-    meta = {"key_kind": "name_firmware", "key_material": "1.0.0"}
+    meta = {
+        "key_kind": "name_firmware",
+        "key_material": "1.0.0",
+        "frames": 16,
+        "width": 24,
+        "height": 16,
+    }
     rows = [
         FrameRow(
             frame=i,
