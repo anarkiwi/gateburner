@@ -59,3 +59,18 @@ Use `max_allocated=bytes_per_task` on a CUDA stage for a CuPy churn limit.
 The CLI enables array tracing automatically for its pytest subprocess.
 The [negative control suite](../tools/negative.sh) exercises PySayMe on
 repeated FFTs, discarded results and increased copy volume.
+
+### DSP application checks
+
+Run `gateburner.policy.dsp_violations(path)` on each Python module in the
+application, including offline controls and indirect worker callbacks. The
+iterator reports file and line for direct transform calls, wide dtype requests,
+implicit double allocations and NumPy operations that compute in double.
+The check resolves imports and simple aliases. It cannot infer arbitrary
+runtime types or inspect compiled libraries.
+
+Use `with policy.scope():` around standalone DSP entry points. Stages enter
+this scope automatically. Direct SciPy FFT dispatch raises inside the scope,
+including calls from library helpers. Use `ctx.fft` or install a local SciPy
+backend that forwards to it. Stage output errors include the path of the
+offending array.

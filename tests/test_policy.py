@@ -170,3 +170,63 @@ def test_absent_torch(monkeypatch):
             gb.DSP("cuda")
     finally:
         tensors._available.cache_clear()  # pylint: disable=protected-access
+
+
+def test_whole_module_dsp_guard(tmp_path):
+    """Callbacks and module constants must satisfy the same policy as the entry point."""
+    path = tmp_path / "reference.py"
+    path.write_text(
+        "import numpy as np\n"
+        "table = np.empty(12)\n"
+        "def reference(x):\n"
+        "    from scipy.fft import fft as local\n"
+        "    return local(x.astype('f8'))\n"
+        "def valid(ctx, x):\n"
+        "    return ctx.fft.transform('fft', x.astype(np.complex64))\n"
+        "dtype = np.float64\n",
+        encoding="utf8",
+    )
+    issues = list(policy.dsp_violations(path))
+    assert len(issues) == 4
+    assert "implicit double" in issues[0]
+    assert "CPU FFT" in issues[1]
+    assert "excess precision" in issues[2] and "excess precision" in issues[3]
+
+
+def _apply(callback, value):
+    return callback(value)
+
+
+def test_dsp_checks_bound_callbacks():
+    """A mapper must validate the DSP work passed through its batch adapter."""
+    with pytest.raises(ValueError, match="CPU FFT"):
+        policy.enforce(
+            partial(_apply, _kernel), "cpu", "single", strict=False, dsp=True
+        )
+
+
+def test_guard_hidden_scipy_dispatch():
+    """Even an indirect SciPy transform must enter through a validated context."""
+    from scipy import fft  # pylint: disable=import-outside-toplevel
+
+    samples = np.arange(8, dtype=np.float32)
+    reference = fft.rfft(samples)
+    transform = getattr(fft, "rfft")
+    policy_cpu = gb.DSP("cpu")
+    ctx = policy_cpu.context()
+    with policy_cpu.scope(), policy_cpu.scope():
+        with pytest.raises(RuntimeError, match="unrouted CPU FFT"):
+            transform(samples)
+        np.testing.assert_array_equal(ctx.fft.transform("rfft", samples), reference)
+    np.testing.assert_array_equal(transform(samples), reference)
+
+
+def test_precision_failure_locates_signal():
+    """Find an offending output across nested result containers and cycles."""
+    from gateburner.memory import footprint  # pylint: disable=import-outside-toplevel
+
+    rows = [{"index": np.arange(2)}]
+    rows.append(rows)
+    rows.append({"iq": np.ones(2, np.complex128)})
+    with pytest.raises(TypeError, match=r"output\[2\]\['iq'\] has dtype complex128"):
+        footprint(rows, single=True)

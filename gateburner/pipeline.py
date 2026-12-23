@@ -22,7 +22,7 @@ from tqdm import tqdm
 from threadpoolctl import threadpool_limits
 
 from . import ProcessPoolExecutor, ThreadPoolExecutor, capacity, _send, _worker
-from .backend import Context, active_dsp
+from .backend import Context, dsp_scope
 from .tensors import TensorContext, tensor_device
 from .lanes import Lanes
 from .isolation import Isolated
@@ -135,12 +135,10 @@ def _context(spec, device):
 
 def _invoke(spec, value, snapshot, next_device, _label):
     _worker.in_stage = True
-    token = active_dsp.set(spec.device) if spec.dsp else None
     try:
-        return _compute(spec, value, snapshot, next_device)
+        with dsp_scope(spec.device) if spec.dsp else nullcontext():
+            return _compute(spec, value, snapshot, next_device)
     finally:
-        if token is not None:
-            active_dsp.reset(token)
         _worker.in_stage = False
 
 

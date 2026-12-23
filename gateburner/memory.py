@@ -59,6 +59,21 @@ def _leaves(value, seen):
         yield value
 
 
+def _location(value, target, seen):
+    """Locate the first failing signal only when reporting a policy violation."""
+    if value is target:
+        return ""
+    if id(value) in seen or not isinstance(value, (dict, list, tuple)):
+        return None
+    seen.add(id(value))
+    items = value.items() if isinstance(value, dict) else enumerate(value)
+    for key, item in items:
+        path = _location(item, target, seen)
+        if path is not None:
+            return f"[{key!r}]{path}"
+    return None
+
+
 def footprint(value, *, single=False):
     """Count distinct array objects without copies and optionally validate output precision."""
     host = gpu = 0
@@ -73,7 +88,11 @@ def footprint(value, *, single=False):
             and str(dtype).rsplit(".", 1)[-1]
             in {"float64", "complex128", "float128", "complex256"}
         ):
-            raise TypeError("double precision output from single precision stage")
+            location = _location(value, leaf, set())
+            raise TypeError(
+                f"double precision output from single precision stage: "
+                f"output{location} has dtype {dtype}"
+            )
         size = getattr(leaf, "nbytes", None)
         if size is None:
             width = getattr(dtype, "itemsize", None)

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .backend import Context
+from .backend import Context, dsp_scope
 from .tensors import TensorContext, tensor_device
 
 
@@ -20,6 +20,10 @@ class DSP:
     def backend(self):
         """Use tensor kernels on CUDA and array kernels on the host."""
         return "torch" if self.device == "cuda" else "array"
+
+    def scope(self):
+        """Guard standalone calls with the same dispatch policy as this DSP's stages."""
+        return dsp_scope(self.device)
 
     def context(self, *, tensor=False):
         """Create a worker-local context, optionally retaining CPU tensors."""

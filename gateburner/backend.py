@@ -1,5 +1,6 @@
 """Worker-local array namespaces and reusable DSP storage."""
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cached_property
 from importlib import import_module
@@ -7,6 +8,30 @@ from importlib import import_module
 from .instrument import measure
 
 active_dsp = ContextVar("active_dsp", default=None)
+
+
+class _UnroutedFFT:
+    """Reject transforms hidden inside SciPy algorithms in a DSP scope."""
+
+    __ua_domain__ = "numpy.scipy.fft"
+
+    @staticmethod
+    def __ua_function__(method, args, kwargs):
+        raise RuntimeError(f"unrouted CPU FFT {method.__name__}: use ctx.fft")
+
+
+@contextmanager
+def dsp_scope(device):
+    """Bind dispatch and reject direct SciPy FFTs on this thread."""
+    if active_dsp.get() == device:
+        yield
+        return
+    token = active_dsp.set(device)
+    try:
+        with import_module("scipy.fft").set_backend(_UnroutedFFT, only=True):
+            yield
+    finally:
+        active_dsp.reset(token)
 
 
 def resolve_device(device):
@@ -57,7 +82,11 @@ class ArrayFFT:
             self.context.check_precision(samples.dtype)
         if axis is None and not name.endswith("n"):
             axis = -1
-        return getattr(self.backend, name)(samples, n, axis, norm, **options)
+        operation = getattr(self.backend, name)
+        if required == "cpu" and self.backend.__name__ == "scipy.fft":
+            with self.backend.set_backend("scipy", only=True):
+                return operation(samples, n, axis, norm, **options)
+        return operation(samples, n, axis, norm, **options)
 
     def shift(self, samples, axes=None, *, inverse=False):
         """Shift the frequency origin on the selected axes."""

@@ -75,12 +75,19 @@ def _violation(call, key, names, device, precision, strict, dsp):
         "gateburner.run",
     }:
         return "nested scheduler"
-    if (device != "cpu" or dsp) and module in {
-        "numpy.fft",
-        "scipy.fft",
-        "scipy.fftpack",
-    }:
+    if (
+        op not in {"set_backend", "next_fast_len", "fftfreq", "rfftfreq"}
+        and (device != "cpu" or dsp)
+        and module
+        in {
+            "numpy.fft",
+            "scipy.fft",
+            "scipy.fftpack",
+        }
+    ):
         return "CPU FFT"
+    if dsp and key in {"numpy.interp", "numpy.polyfit", "numpy.linalg.lstsq"}:
+        return "implicit double computation"
     if dsp and module in {"torch.fft", "cupy.fft", "cupyx.scipy.fft"}:
         return "use ctx.fft for DSP transforms"
     if strict and device != "cpu":
@@ -94,6 +101,8 @@ def _violation(call, key, names, device, precision, strict, dsp):
 def _precision(call, key, names, module, op):
     array_module = module in {"numpy", "cupy", "xp"} or module.endswith(".xp")
     slot = _DEFAULTS.get(op) if array_module else None
+    if array_module and op == "full":
+        slot = 2 if len(call.args) > 2 else None
     if op == "astype" or key in {"numpy.dtype", "cupy.dtype"}:
         slot = 0
     if (
@@ -188,6 +197,10 @@ def stages(path, device="cpu", precision="single"):
 def enforce(fn, device, precision, *, strict=True, dsp=False):
     """Check a source-backed function before launching any workers."""
     if isinstance(fn, partial):
+        if dsp:
+            for arg in (*fn.args, *fn.keywords.values()):
+                if inspect.isfunction(arg):
+                    enforce(arg, device, precision, strict=strict, dsp=True)
         fn = fn.func
     if not inspect.isfunction(fn):
         return
@@ -206,3 +219,26 @@ def enforce(fn, device, precision, *, strict=True, dsp=False):
     problems = list(_scan(path, tree, roots))
     if problems:
         raise ValueError("\n".join(problems))
+
+
+def dsp_violations(path):
+    """Check every scope of a DSP source file, including initialization and indirect callbacks."""
+    path = Path(path)
+    tree = _source(path, path.stat().st_mtime_ns)
+    outer = bindings(tree.body, {})
+
+    def visit(node, names):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = bindings(node.body, names)
+        if isinstance(node, ast.Call):
+            key = _key(node.func, names)
+            issue = _violation(node, key, names, "auto", "single", False, True)
+            if issue and issue != "nested scheduler":
+                yield f"{path}:{node.lineno}: {issue} ({key})"
+        elif isinstance(node, ast.Attribute) and node.attr in _WIDE:
+            if _key(node.value, names) in {"numpy", "cupy", "torch", "xp"}:
+                yield f"{path}:{node.lineno}: excess precision ({_key(node, names)})"
+        for child in ast.iter_child_nodes(node):
+            yield from visit(child, names)
+
+    yield from visit(tree, outer)
