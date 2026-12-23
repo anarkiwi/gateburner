@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 from functools import cached_property
 from importlib import import_module
 
@@ -30,7 +31,7 @@ def dsp_scope(device):
         raise RuntimeError("cannot change device inside an active DSP scope")
     token = active_dsp.set(device)
     try:
-        with import_module("scipy.fft").set_backend(_UnroutedFFT, only=True):
+        with import_module("scipy.fft").set_backend(_UnroutedFFT(), only=True):
             yield
     finally:
         active_dsp.reset(token)
@@ -86,7 +87,7 @@ class ArrayFFT:
             axis = -1
         operation = getattr(self.backend, name)
         if required == "cpu" and self.backend.__name__ == "scipy.fft":
-            with self.backend.set_backend("scipy", only=True):
+            with copy(self.backend.set_backend("scipy", only=True)):
                 return operation(samples, n, axis, norm, **options)
         return operation(samples, n, axis, norm, **options)
 
