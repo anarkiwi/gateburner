@@ -8,14 +8,12 @@ import cv2
 from syncsummoner import aesthetics
 from syncsummoner.probe.archive import FrameArchive
 from syncsummoner.probe.replay import replay
-from threadpoolctl import threadpool_limits
 
 from gateburner import ProcessPoolExecutor
 
 
 def _initialize():
     cv2.setNumThreads(1)  # pylint: disable=no-member
-    threadpool_limits(1)
 
 
 def profiled(profile_dir):
@@ -24,7 +22,8 @@ def profiled(profile_dir):
         ProcessPoolExecutor,
         profile_dir=profile_dir,
         initializer=_initialize,
-        label=lambda _fn, args, _kwargs: args[1],
+        native_threads=1,
+        label=lambda _fn, args, _kwargs: args[0].name,
     )
 
 

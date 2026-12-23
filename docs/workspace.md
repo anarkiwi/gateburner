@@ -31,3 +31,9 @@ Strict consecutive CUDA stages keep array payloads on device. A download via
 `ctx.host` or a nonempty host buffer at that boundary fails. Download at the
 last CUDA stage before CPU work. Checks cover the standard containers handled
 by `footprint`. Opaque objects require application checks.
+
+For windowed transforms, `ws.frame_power(frames, length, dtype="complex64")`
+counts the tapered plane, spectrum and power together. Pass the total number
+of frames across all leading axes and the tapered sample dtype. Real inputs
+use the one-sided FFT size. Include the taper separately as a resource or
+workspace and supply any FFT plan bytes via `scratch=`.

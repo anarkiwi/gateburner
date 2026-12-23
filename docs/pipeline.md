@@ -40,6 +40,46 @@ tasks before resuming pipeline work. The session accepts an optional
 breaks, call `session.discard(kind)` before borrowing it again. Pipeline runs
 drain outstanding futures on failure and retire broken executors automatically.
 
+### Process lifetime and numerical threads
+
+Both `gb.Session` and `gb.ProcessPoolExecutor` accept `parent_death=True` for
+spawned processes on Linux. A worker receives SIGKILL when its creating thread
+exits. Submit from a long-lived thread and use normal shutdown for cleanup.
+Forkserver pools reject this option.
+
+Set `native_threads=1` to limit supported native libraries and set OpenMP,
+OpenBLAS, MKL and NumExpr environment variables inside process workers before
+the application initializer. The default limits loaded libraries to one thread
+and preserves inherited environment variables. To limit thread creation during
+spawn imports, set these variables before starting Python.
+
+Inside a stage, helpers may call `gb.current_context()` to reuse the worker's
+array or tensor context and `gb.in_stage()` to choose an inline computation.
+Outside the stage these return `None` and `False`. Do not retain a borrowed
+context or pass it to another thread.
+
+## Weighted progress and finite maps
+
+`gb.run` advances progress on terminal stage completion, including when
+`ordered=True` holds a result for delivery. Set `weight` to a coordinator
+function returning finite nonnegative units per admitted input. Supply
+`total` in those units for a percentage. Weighted runs without a total show
+work and rate without scanning the input. For splittable ranges count only
+owned units, for example `lambda p: p.core_range[1] - p.core_range[0]`.
+
+For a finite collection, `gb.map` materializes inputs, computes each weight
+once and returns a list in original order. Equal weights retain input order.
+Use indivisible jobs and allow memory for all inputs and results.
+
+```python
+import gateburner as gb
+
+if __name__ == "__main__":
+    sizes = gb.map(len, ["ab", "longer", "c"], weight=len,
+                   schedule="largest-first", unit="char", workers=2)
+    assert sizes == [2, 6, 1]
+```
+
 ## Recording ranges
 
 ```python

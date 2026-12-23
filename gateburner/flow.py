@@ -10,7 +10,7 @@ from operator import index
 import sqlite3
 from threading import RLock
 
-from .pipeline import run
+from .pipeline import checked_weight, run
 from .control import Inbox
 from .work import Part
 
@@ -46,6 +46,33 @@ def _fixed(item):
     if isinstance(item, Part) and item.minimum is not None:
         raise ValueError("keyed runs require indivisible descriptors")
     return item
+
+
+def map(
+    fn, jobs, *, weight=None, schedule="input", **options
+):  # pylint: disable=redefined-builtin
+    """Collect finite indivisible jobs in input order, with optional heavy-first dispatch."""
+    if schedule not in ("input", "largest-first"):
+        raise ValueError("expected input or largest-first schedule")
+    items = [_fixed(job) for job in jobs]
+    order = range(len(items))
+    if weight is not None:
+        weights = [checked_weight(weight(job)) for job in items]
+        if schedule == "largest-first":
+            order = sorted(order, key=weights.__getitem__, reverse=True)
+        units = (weights[i] for i in order)
+        options.setdefault("total", sum(weights))
+        options["weight"] = lambda _: next(units)
+    else:
+        options.setdefault("total", len(items))
+    positions = iter(order)
+    answers = [None] * len(items)
+    results = run(
+        (items[i] for i in order), fn, result_key=lambda _: next(positions), **options
+    )
+    for position, answer in results:
+        answers[position] = answer
+    return answers
 
 
 def _ordered(options):

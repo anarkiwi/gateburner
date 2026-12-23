@@ -118,3 +118,43 @@ def test_native_fft_policy():
             ctx.fft.transform("fft", np.ones(8))
         with pytest.raises(ValueError, match="unknown transform"):
             ctx.fft.transform("invalid", np.ones(8, dtype=np.float32))
+
+
+@pytest.mark.parametrize("precision", ["single", "double"])
+@pytest.mark.parametrize("periodic", [True, False])
+def test_frames(precision, periodic):
+    """Strided inputs retain leading axes, overlap and native precision."""
+    ctx = backend.Context("cpu", precision)
+    samples = ctx.asarray(np.arange(40).reshape(2, 20))[:, ::2]
+    frames = ctx.frames(samples, 5, 3)
+    assert np.shares_memory(samples, frames)
+    np.testing.assert_array_equal(
+        frames, np.stack([samples[:, :5], samples[:, 3:8]], axis=1)
+    )
+    window = ctx.windows.hann(5, periodic)
+    assert window.dtype == ctx.real
+    reference = np.hanning(6)[:-1] if periodic else np.hanning(5)
+    np.testing.assert_allclose(window, reference, atol=np.spacing(ctx.real(1)))
+    np.testing.assert_array_equal(ctx.windows.hann(1, periodic), [1])
+
+
+def test_frame_limits():
+    """Reject invalid or implicit input conversions before framing."""
+    ctx = backend.Context("cpu")
+    with pytest.raises(ValueError):
+        ctx.windows.hann(0)
+    with pytest.raises(TypeError):
+        ctx.frames([1, 2], 1)
+    with pytest.raises(ValueError):
+        ctx.frames(ctx.asarray([1, 2]), 1, 0)
+    with pytest.raises(ValueError):
+        ctx.frames(ctx.asarray([1, 2]), 3)
+    with pytest.raises(TypeError):
+        backend.Context("cpu", dsp=True).frames(np.arange(4), 2)
+
+
+def test_hann_edges():
+    """Small nonzero coefficients survive single-precision evaluation."""
+    window = backend.Context("cpu").windows.hann(65536, periodic=False)
+    np.testing.assert_array_equal(window, window[::-1])
+    np.testing.assert_allclose(window[1], np.sin(np.pi / 65535) ** 2, rtol=1e-6)

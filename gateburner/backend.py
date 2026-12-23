@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from copy import copy
 from functools import cached_property
 from importlib import import_module
+from operator import index
 
 from .instrument import measure
 
@@ -106,6 +107,32 @@ class ArrayFFT:
         return xp.square(magnitude, out=magnitude)
 
 
+class Windows:
+    """Generate resident tapers at the worker's precision."""
+
+    def __init__(self, context):
+        self.context = context
+
+    def hann(self, length, periodic=True):
+        """Periodic Hann for spectral analysis or symmetric Hann for filter design."""
+        length = index(length)
+        if length < 1:
+            raise ValueError("expected positive length")
+        ctx = self.context
+        xp = ctx.xp
+        placement = {"device": ctx.device} if hasattr(xp, "hann_window") else {}
+        if length == 1:
+            return xp.ones(1, dtype=ctx.real, **placement)
+        period = length if periodic else length - 1
+        positions = xp.arange(length, **placement)
+        distance = xp.minimum(positions, period - positions)
+        window = ctx.asarray(distance, dtype=ctx.real)
+        window *= xp.pi / period
+        xp.sin(window, out=window)
+        window *= window
+        return window
+
+
 class Context:
     """Device and precision policy for a single worker."""
 
@@ -170,6 +197,26 @@ class Context:
     def fft(self):
         """FFT operations for this worker."""
         return ArrayFFT(self)
+
+    @cached_property
+    def windows(self):
+        """Window functions for this worker."""
+        return Windows(self)
+
+    def frames(self, samples, length, hop=1):
+        """View complete frames along the last axis of resident samples."""
+        length, hop = index(length), index(hop)
+        if length < 1 or hop < 1:
+            raise ValueError("expected positive length and hop")
+        if self.single:
+            self.check_signal(samples)
+        return self._frames(samples, length, hop)
+
+    def _frames(self, samples, length, hop):
+        if not isinstance(samples, self.xp.ndarray):
+            raise TypeError(f"expected a resident {self.device} array")
+        view = self.xp.lib.stride_tricks.sliding_window_view(samples, length, axis=-1)
+        return view[..., ::hop, :]
 
     @property
     def real(self):

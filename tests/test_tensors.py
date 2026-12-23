@@ -81,3 +81,31 @@ def test_read_only_input():
     ctx.asarray(samples).zero_()
     assert samples.tolist() == [0, 1, 2, 3]
     assert ctx.asarray(samples[::-1]).tolist() == [3, 2, 1, 0]
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_tensor_frames(device):
+    """Keep frame views and tapers resident through power computation."""
+    torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    ctx = gb.DSP(device).context(tensor=True)
+    data = np.arange(20, dtype=np.float32).reshape(2, 10)
+    samples = ctx.asarray(data)
+    frames = ctx.frames(samples, 4, 3)
+    assert frames.data_ptr() == samples.data_ptr()
+    window = ctx.windows.hann(4)
+    assert ctx.windows.hann(65536, periodic=False)[1].item() > 0
+    power = ctx.fft.power(frames * window)
+    assert power.device == samples.device
+    assert power.dtype == torch.float32
+    assert ctx.downloaded == 0
+    expected = np.lib.stride_tricks.sliding_window_view(data, 4, axis=-1)[:, ::3]
+    np.testing.assert_allclose(
+        ctx.host(power),
+        abs(np.fft.rfft(expected * np.hanning(5)[:-1])) ** 2,
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    with pytest.raises(ValueError):
+        ctx.frames(samples, 11)

@@ -99,3 +99,19 @@ def test_resident(tmp_path):
                 profile_dir=tmp_path / "limit",
             )
         )
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64", "complex64", "complex128"])
+def test_frame_storage(dtype):
+    """Count actual tapered data, spectrum and power arrays."""
+    ctx = gb.Context("cpu", "single" if dtype in ("float32", "complex64") else "double")
+    samples = np.arange(11, dtype=dtype)
+    tapered = ctx.frames(samples, 5, 2) * ctx.windows.hann(5)
+    bins = ctx.fft.transform("fft" if np.iscomplexobj(samples) else "rfft", tapered)
+    power = ctx.fft.power(tapered)
+    assert (
+        ws.frame_power(4, 5, dtype, scratch=3)
+        == tapered.nbytes + bins.nbytes + power.nbytes + 3
+    )
+    with pytest.raises(ValueError):
+        ws.frame_power(4, 5, "int32")

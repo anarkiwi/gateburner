@@ -19,7 +19,7 @@ jobs:
       - run: python -m gateburner check --static
       - run: bash tools/negative.sh
       - run: pysayme check --behaviour --vectorize
-      - run: pytest -n auto --cov=gateburner --cov-report=term-missing --cov-fail-under=86
+      - run: pytest -n auto --dist=worksteal --cov=gateburner --cov-report=term-missing --cov-fail-under=86
       - run: bash tools/efficiency.sh ${BASE:+"$BASE"}
         env:
           BASE: ${{ github.event.pull_request.base.sha }}

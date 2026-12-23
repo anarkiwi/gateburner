@@ -2,6 +2,8 @@
 
 import json
 import sys
+from threading import Event
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -170,3 +172,77 @@ def test_nested(tmp_path):
 
     with pytest.raises(ValueError, match="nested scheduler"):
         list(gb.run([1], gb.Stage(nested, executor="thread"), profile_dir=tmp_path))
+
+
+def test_weighted_completion(tmp_path, monkeypatch):
+    """The second item can complete before the first is deliverable."""
+
+    released = Event()
+    meter = MagicMock()
+    meter.update.side_effect = lambda _: released.set()
+    monkeypatch.setattr("gateburner.pipeline.tqdm", meter)
+
+    @gb.stage(executor="thread", strict=False)
+    def work(value):
+        if value == 1:
+            assert released.wait(5)
+        return value
+
+    meter.return_value.__enter__.return_value = meter
+    results = gb.run(
+        [1, 4],
+        work,
+        workers=2,
+        weight=int,
+        unit="sample",
+        ordered=True,
+        profile_dir=tmp_path,
+    )
+    assert list(results) == [1, 4]
+    assert [call.args[0] for call in meter.update.call_args_list] == [4, 1]
+    assert meter.call_args.kwargs == dict(total=None, disable=False, unit="sample")
+
+
+def test_weighted_split(tmp_path, monkeypatch):
+    """Only owned units contribute after subdivision."""
+
+    meter = MagicMock(total=8)
+    meter.return_value.__enter__.return_value = meter
+    monkeypatch.setattr("gateburner.pipeline.tqdm", meter)
+    parts = gb.partition([8], length=int, size=8, minimum=1)
+
+    def width(part):
+        return part.core_range[1] - part.core_range[0]
+
+    results = gb.run(
+        parts,
+        gb.Stage(width, executor="thread"),
+        workers=1,
+        weight=width,
+        total=8,
+        estimate=lambda p: gb.Cost(width(p)),
+        budget=gb.Cost(2),
+        profile_dir=tmp_path,
+    )
+    assert list(results) == [2] * 4
+    assert meter.total == sum(call.args[0] for call in meter.update.call_args_list) == 8
+
+
+def test_scope(tmp_path):
+    """Reused worker threads clear their context on return and exception."""
+
+    @gb.stage(executor="thread")
+    def inspect_worker(value, ctx):
+        assert gb.in_stage() and gb.current_context() is ctx
+        if value < 0:
+            raise ValueError("bad input")
+        return ctx.device
+
+    assert gb.current_context() is None and not gb.in_stage()
+    with gb.Session(1, profile_dir=tmp_path) as session:
+        assert list(gb.run([1], inspect_worker, session=session)) == ["cpu"]
+        with pytest.raises(ValueError, match="bad input"):
+            list(gb.run([-1], inspect_worker, session=session))
+        pool = session.pool("thread")
+        assert pool.submit(gb.current_context).result() is None
+        assert not pool.submit(gb.in_stage).result()
