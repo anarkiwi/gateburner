@@ -102,7 +102,20 @@ def _precision(call, key, names, module, op):
     array_module = module in {"numpy", "cupy", "xp"} or module.endswith(".xp")
     slot = _DEFAULTS.get(op) if array_module else None
     if array_module and op == "full":
-        slot = 2 if len(call.args) > 2 else None
+        fill = next((kw.value for kw in call.keywords if kw.arg == "fill_value"), None)
+        if len(call.args) > 1:
+            fill = call.args[1]
+        if isinstance(fill, ast.UnaryOp):
+            fill = fill.operand
+        wide = isinstance(fill, ast.Constant) and isinstance(
+            fill.value, (float, complex)
+        )
+        if (
+            len(call.args) > 2
+            or wide
+            or _key(fill, names) in {"numpy.nan", "numpy.inf", "math.inf", "math.nan"}
+        ):
+            slot = 2
     if op == "astype" or key in {"numpy.dtype", "cupy.dtype"}:
         slot = 0
     if (

@@ -230,3 +230,14 @@ def test_precision_failure_locates_signal():
     rows.append({"iq": np.ones(2, np.complex128)})
     with pytest.raises(TypeError, match=r"output\[2\]\['iq'\] has dtype complex128"):
         footprint(rows, single=True)
+
+
+def test_fill_precision(tmp_path):
+    """Inferred floating fills need an explicit dtype. Integer indices stay exact."""
+    path = tmp_path / "fills.py"
+    path.write_text(
+        "import numpy as np\nnp.full(8, -np.inf)\nnp.full(8, fill_value=0.5)\n"
+        "np.full(8, -1)\nnp.full(8, np.nan, np.float32)\n",
+        encoding="utf8",
+    )
+    assert len(list(policy.dsp_violations(path))) == 2
