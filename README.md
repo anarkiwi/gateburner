@@ -1,5 +1,7 @@
 # Gateburner
 
+#### Help agents efficiently use every core on a machine.
+
 Bounded Linux pipelines for Python 3.12+ with CPU pools, optional CUDA execution, shared array handoff and live diagnostics.
 
 ```sh
