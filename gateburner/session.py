@@ -1,6 +1,6 @@
 """Reusable worker pools for sequential bounded pipelines."""
 
-from concurrent.futures import BrokenExecutor, wait
+from concurrent.futures import BrokenExecutor
 from contextlib import ExitStack, contextmanager
 import math
 from pathlib import Path
@@ -8,13 +8,20 @@ from tempfile import TemporaryDirectory
 import threading
 import uuid
 
-from . import ProcessPoolExecutor, ThreadPoolExecutor, capacity, _worker
+from . import (
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    capacity,
+    in_stage,
+    _drain,
+    _process_initializer,
+)
 from .utilization import timed
 
 
 def coordinator():
     """Allow orchestration in an executor, but never recursive pipeline stages."""
-    if getattr(_worker, "in_stage", False):
+    if in_stage():
         raise RuntimeError("cannot start a nested pipeline inside a stage")
 
 
@@ -27,6 +34,8 @@ class Session:
         *,
         initializer=None,
         initargs=(),
+        parent_death=False,
+        native_threads=None,
         profile_dir=None,
         transient=False,
         interval=1.0,
@@ -35,7 +44,11 @@ class Session:
         self.workers = capacity() if workers is None else workers
         if self.workers < 1 or not math.isfinite(interval) or interval <= 0:
             raise ValueError("positive workers and sampling interval required")
-        self.setup = initializer, tuple(initargs)
+        self._requested = initializer, tuple(initargs)
+        self.setup = (
+            _process_initializer(initializer, parent_death, native_threads),
+            self._requested[1],
+        )
         self.interval = interval
         self.label = label
         self.profiles = []
@@ -112,7 +125,7 @@ class Session:
             raise RuntimeError("session must be open")
         if workers is not None and workers != self.workers:
             raise ValueError("workers must match the session")
-        if setup not in ((None, ()), self.setup):
+        if setup not in ((None, ()), self._requested):
             raise ValueError("initializer and initargs must match the session")
         return self.workers, self.setup
 
@@ -125,9 +138,7 @@ class Session:
             try:
                 yield
             finally:
-                pending = [f for f in job.running if not f.cancel()]
-                if pending:
-                    wait(pending)
+                _drain(job.running)
                 job.running.clear()
         except BrokenExecutor:
             for kind, pool in job.pools.items():

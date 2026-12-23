@@ -105,6 +105,13 @@ class TensorContext(Context):
                 self.activity["synchronizations"] += 1
         return result
 
+    def _frames(self, samples, length, hop):
+        if not self.xp.is_tensor(samples) or samples.device.type != self.device:
+            raise TypeError(f"expected a resident {self.device} tensor")
+        if samples.ndim == 0 or samples.shape[-1] < length:
+            raise ValueError("expected at least one full frame")
+        return samples.unfold(-1, length, hop)
+
     def _stream(self):
         return self.xp.cuda.current_stream()
 

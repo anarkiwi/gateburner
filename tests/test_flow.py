@@ -4,6 +4,7 @@ from contextlib import closing
 from operator import add
 from threading import Event
 import pytest
+import gateburner as gb
 
 from gateburner.flow import Checkpoint, batches, follow, reduce_run, scatter
 from gateburner.pipeline import Stage
@@ -247,3 +248,30 @@ def test_directional_halos():
     assert right.owns(4) and not left.owns(4)
     with pytest.raises(ValueError):
         list(partition([range(1)], size=1, overlap=(-1, 1)))
+
+
+def test_weighted_map(tmp_path):
+    """Stable heavy-first submission retains input positions and duplicates."""
+    seen = []
+
+    def record(job):
+        seen.append(job)
+        return job.upper()
+
+    stage = Stage(record, executor="thread")
+    jobs = ["a", "xyz", "def", "a"]
+    assert gb.map(
+        stage,
+        iter(jobs),
+        weight=len,
+        schedule="largest-first",
+        workers=1,
+        profile_dir=tmp_path,
+    ) == ["A", "XYZ", "DEF", "A"]
+    assert seen == ["xyz", "def", "a", "a"]
+    assert gb.map(abs, [-2, 3], workers=1, profile_dir=tmp_path / "plain") == [2, 3]
+    with pytest.raises(ValueError, match="schedule"):
+        gb.map(abs, [], schedule="unknown")
+    for value in (-1, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="weight"):
+            gb.map(abs, [value], weight=float)

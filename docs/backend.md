@@ -47,3 +47,19 @@ entirely of single-precision accelerated code, `gateburner check detector/spectr
 checks explicit CPU FFT and wide type references throughout the file. Omit file
 arguments for stage discovery and PySayMe. Use [GPU counters](gpu.md) to
 inspect live device activity.
+
+## Windowed power
+
+```python
+samples = ctx.asarray(iq)
+frames = ctx.frames(samples, length=1024, hop=512)
+taper = ctx.windows.hann(1024)
+power = ctx.fft.power(frames * taper)
+```
+
+`frames` requires resident samples with at least one full frame. It preserves
+leading axes, replaces the last axis with frame and sample axes, and drops
+incomplete tails. Treat the overlapping view as read-only. Hann tapers use
+the context's real precision on its device. Use `periodic=False` for symmetry.
+Cache a fixed taper with `gb.resource` when reusing it across tasks. Apply
+any normalization required by the estimator after computing power.

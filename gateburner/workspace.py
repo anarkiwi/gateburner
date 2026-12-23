@@ -31,6 +31,21 @@ def fft(length, batch=1, dtype="complex64", *, real=False, power=False, scratch=
     ) + _size(scratch)
 
 
+def frame_power(frames, length, dtype="complex64", *, scratch=0):
+    """Tapered samples, FFT bins and power for complete frames."""
+    sample = np.dtype(dtype)
+    if sample not in (np.float32, np.float64, np.complex64, np.complex128):
+        raise ValueError("expected single or double precision samples")
+    return tensor((frames, length), sample) + fft(
+        length,
+        frames,
+        np.promote_types(sample, "complex64"),
+        real=sample.kind == "f",
+        power=True,
+        scratch=scratch,
+    )
+
+
 def convolution(length, taps, batch=1, dtype="float32", *, scratch=0):
     """Full linear convolution with an explicit algorithm workspace."""
     return tensor((batch, _size(length, 1) + _size(taps, 1) - 1), dtype) + _size(

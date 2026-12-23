@@ -1,11 +1,15 @@
 """Drop-in process scheduling with live, local job profiles."""
 
 from concurrent import futures
+import ctypes
 import faulthandler
+from functools import partial
 import json
 import math
 import multiprocessing
+from operator import index
 import os
+from queue import SimpleQueue
 import resource as usage
 import signal
 import sys
@@ -23,6 +27,16 @@ from .profile import Profile
 _worker = threading.local()
 
 
+def current_context():
+    """Return the executing stage's context, or None outside a stage."""
+    return getattr(_worker, "context", None)
+
+
+def in_stage():
+    """Whether the current worker is executing a stage."""
+    return getattr(_worker, "in_stage", False)
+
+
 def _send(**fields):
     if hasattr(_worker, "tid"):
         fields["tid"] = _worker.tid
@@ -33,6 +47,42 @@ def _send(**fields):
         _worker.writer.send(payload.encode())
     except (BrokenPipeError, ConnectionResetError):
         pass
+
+
+def _initialize(parent, threads, initializer, *args):
+    if parent is not None:
+        pr_set_pdeathsig = 1
+        if ctypes.CDLL(None, use_errno=True).prctl(
+            pr_set_pdeathsig, signal.SIGKILL, 0, 0, 0
+        ):
+            raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG)")
+        if os.getppid() != parent:
+            os._exit(1)
+    if threads is not None:
+        for name in (
+            "OMP_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+        ):
+            os.environ[name] = str(threads)
+        _worker.limits = threadpool_limits(limits=threads)
+    if initializer is not None:
+        initializer(*args)
+
+
+def _process_initializer(initializer, parent_death, native_threads):
+    if initializer is not None and not callable(initializer):
+        raise TypeError("initializer must be callable")
+    if native_threads is not None:
+        native_threads = index(native_threads)
+        if native_threads < 1:
+            raise ValueError("native_threads must be positive")
+    elif not parent_death:
+        return initializer
+    return partial(
+        _initialize, os.getpid() if parent_death else None, native_threads, initializer
+    )
 
 
 def _start(writer, directory, initializer, args):
@@ -199,6 +249,8 @@ class ProcessPoolExecutor(_Profiled, futures.ProcessPoolExecutor):
         initargs=(),
         *,
         max_tasks_per_child=None,
+        parent_death=False,
+        native_threads=None,
         profile_dir=None,
         label=None,
         interval=1.0,
@@ -206,6 +258,9 @@ class ProcessPoolExecutor(_Profiled, futures.ProcessPoolExecutor):
         context = mp_context or multiprocessing.get_context("spawn")
         if context.get_start_method() == "fork":
             raise ValueError("use spawn or forkserver for threaded profiling")
+        if parent_death and context.get_start_method() != "spawn":
+            raise ValueError("parent_death requires spawn")
+        initializer = _process_initializer(initializer, parent_death, native_threads)
         super().__init__(
             max_workers,
             profile_dir,
@@ -230,12 +285,19 @@ def each(fn, jobs, *, workers=None, total=None, **options):
             yield pair
 
 
+def _drain(pending):
+    running = [future for future in pending if not future.cancel()]
+    if running:
+        futures.wait(running)
+
+
 def completed(submit, jobs, window):
     """Bound submissions on a borrowed executor and drain outstanding work on close."""
     if window < 1:
         raise ValueError("positive window required")
     source = iter(jobs)
     pending = {}
+    ready = SimpleQueue()
     try:
         while True:
             while len(pending) < window:
@@ -243,17 +305,15 @@ def completed(submit, jobs, window):
                     job = next(source)
                 except StopIteration:
                     break
-                pending[submit(job)] = job
+                future = submit(job)
+                pending[future] = job
+                future.add_done_callback(ready.put)
             if not pending:
                 return
-            done, _ = futures.wait(pending, return_when=futures.FIRST_COMPLETED)
-            for future in done:
-                yield pending.pop(future), future.result()
+            future = ready.get()
+            yield pending.pop(future), future.result()
     finally:
-        for future in pending:
-            future.cancel()
-        if pending:
-            futures.wait(pending)
+        _drain(pending)
 
 
 def __getattr__(name):
@@ -263,7 +323,7 @@ def __getattr__(name):
     for module, names in (
         ("placement", ("Placement",)),
         ("control", ("Control", "Inbox")),
-        ("flow", ("batches", "follow", "scatter", "reduce_run", "Checkpoint")),
+        ("flow", ("map", "batches", "follow", "scatter", "reduce_run", "Checkpoint")),
         ("pipeline", ("Stage", "stage", "run")),
         ("session", ("Session",)),
         ("dsp", ("DSP",)),

@@ -139,6 +139,7 @@ def _invoke(spec, value, snapshot, next_device, _label):
         with dsp_scope(spec.device) if spec.dsp else nullcontext():
             return _compute(spec, value, snapshot, next_device)
     finally:
+        _worker.context = None
         _worker.in_stage = False
 
 
@@ -152,6 +153,7 @@ def _compute(spec, value, snapshot, next_device):
     if key not in _local.contexts:
         _local.contexts[key] = _context(spec, spec.device)
     ctx = _local.contexts[key]
+    _worker.context = ctx
     monitor = (
         ctx.measure(spec.strict, spec.max_allocated)
         if spec.strict or spec.max_allocated is not None
@@ -193,6 +195,7 @@ class Item:
     keys: tuple = ()
     path: tuple = ()
     step: int = 0
+    weight: float = 1
 
     @property
     def following(self):
@@ -431,7 +434,7 @@ class Pipeline:
                 self.running[future] = (i, item)
                 row["active"] += 1
 
-    def finish(self, reading):
+    def finish(self, reading, meter):
         """Advance completed futures without waiting for input order."""
         futures = list(self.running)
         if reading is not None:
@@ -466,6 +469,7 @@ class Pipeline:
                 self.queues[target].append(item, key=item.keys[target])
             else:
                 self.ready[item.index] = item
+                meter.update(item.weight)
 
     def enqueue(self, source, pending, meter, count):
         """Assign an input once memory is available."""
@@ -483,6 +487,8 @@ class Pipeline:
             source.assign(pending, force_cpu=True)
         if not self.memory.admit(pending, count, source.automatic):
             return False
+        if source.weight is not None:
+            pending.weight = checked_weight(source.weight(pending.value))
         if source.result_key:
             pending.identity = source.result_key(pending.value)
         pending.keys = tuple(
@@ -519,7 +525,6 @@ class Pipeline:
                 self.memory.used = self.memory.used.available(item.cost)
                 count -= 1
                 delivered += 1
-                meter.update()
                 result, item.value = item.value, None
                 start = time.monotonic()
                 yield (item.identity, result) if source.result_key else result
@@ -558,13 +563,21 @@ class Pipeline:
                 return
             self.dispatch()
             self.publish()
-            self.finish(None if self.controller.paused else reading)
+            self.finish(None if self.controller.paused else reading, meter)
+
+
+def checked_weight(value):
+    """Reject invalid progress units before dispatch."""
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("expected a finite nonnegative weight")
+    return value
 
 
 class Inputs:
     """Lazily subdivide only inputs with a declared legal minimum."""
 
-    def __init__(self, inputs, job, estimate, label, result_key):
+    def __init__(self, inputs, job, estimate, label, result_key, weight):
+        self.weight = weight
         self.routes = job.routes
         self.result_key = result_key
         self.source = iter(inputs)
@@ -607,7 +620,7 @@ class Inputs:
             item.value, right = children
             self.pending.append(right)
             self.memory.splits += 1
-            if meter.total is not None:
+            if meter.total is not None and self.weight is None:
                 meter.total += 1
             self.assign(item, force_cpu)
             item.label = ""
@@ -640,6 +653,8 @@ def run(  # pylint: disable=too-many-locals
     timeout=None,
     session=None,
     progress=True,
+    weight=None,
+    unit="it",
 ):
     """Yield completed results. Estimate peak live bytes per input, including outputs."""
     coordinator()
@@ -672,17 +687,17 @@ def run(  # pylint: disable=too-many-locals
     with (directory / "job.json").open("x", encoding="utf8") as stream:
         stream.write("{}")
     print(f"gateburner status {directory}", file=sys.stderr)
-    if total is None and hasattr(inputs, "__len__"):
+    if total is None and weight is None and hasattr(inputs, "__len__"):
         total = len(inputs)
     try:
         with (
             threadpool_limits(1),
             job.stack,
             session.lease(job) if session else nullcontext(),
-            tqdm(total=total, disable=not progress) as meter,
+            tqdm(total=total, disable=not progress, unit=unit) as meter,
         ):
             yield from job.execute(
-                Inputs(inputs, job, estimate, label, result_key),
+                Inputs(inputs, job, estimate, label, result_key, weight),
                 ordered,
                 meter,
                 job.reader(streaming or job.inbox is not None),
