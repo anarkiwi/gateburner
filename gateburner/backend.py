@@ -120,18 +120,16 @@ class Windows:
             raise ValueError("expected positive length")
         ctx = self.context
         xp = ctx.xp
-        if hasattr(xp, "hann_window"):
-            return xp.hann_window(
-                length, periodic=periodic, dtype=ctx.real, device=ctx.device
-            )
+        placement = {"device": ctx.device} if hasattr(xp, "hann_window") else {}
         if length == 1:
-            return xp.ones(1, dtype=ctx.real)
+            return xp.ones(1, dtype=ctx.real, **placement)
         period = length if periodic else length - 1
-        window = xp.arange(length, dtype=ctx.real)
-        window *= 2 * xp.pi / period
-        xp.cos(window, out=window)
-        window *= -0.5
-        window += 0.5
+        positions = xp.arange(length, **placement)
+        distance = xp.minimum(positions, period - positions)
+        window = ctx.asarray(distance, dtype=ctx.real)
+        window *= xp.pi / period
+        xp.sin(window, out=window)
+        window *= window
         return window
 
 

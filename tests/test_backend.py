@@ -151,3 +151,10 @@ def test_frame_limits():
         ctx.frames(ctx.asarray([1, 2]), 3)
     with pytest.raises(TypeError):
         backend.Context("cpu", dsp=True).frames(np.arange(4), 2)
+
+
+def test_hann_edges():
+    """Small nonzero coefficients survive single-precision evaluation."""
+    window = backend.Context("cpu").windows.hann(65536, periodic=False)
+    np.testing.assert_array_equal(window, window[::-1])
+    np.testing.assert_allclose(window[1], np.sin(np.pi / 65535) ** 2, rtol=1e-6)

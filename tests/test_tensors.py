@@ -95,6 +95,7 @@ def test_tensor_frames(device):
     frames = ctx.frames(samples, 4, 3)
     assert frames.data_ptr() == samples.data_ptr()
     window = ctx.windows.hann(4)
+    assert ctx.windows.hann(65536, periodic=False)[1].item() > 0
     power = ctx.fft.power(frames * window)
     assert power.device == samples.device
     assert power.dtype == torch.float32
