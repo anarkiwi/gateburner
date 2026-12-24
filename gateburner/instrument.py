@@ -4,6 +4,8 @@ from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 import sys
 
+from .errors import PolicyMemoryError
+
 
 @lru_cache
 def _hook(base):
@@ -97,6 +99,6 @@ def measure(ctx, strict=True, max_allocated=None):
         else counters["allocated_bytes"]
     )
     if max_allocated is not None and allocated > max_allocated:
-        raise MemoryError(
+        raise PolicyMemoryError(
             f"CUDA allocation churn exceeded {max_allocated} bytes: {counters}"
         )

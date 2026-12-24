@@ -1,6 +1,7 @@
 """Bounded linear stages with lifetime reservations and lazy worker contexts."""
 
 from concurrent.futures import (
+    BrokenExecutor,
     CancelledError,
     wait,
     FIRST_COMPLETED,
@@ -10,6 +11,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 import inspect
+from itertools import chain
 import json
 import math
 from pathlib import Path
@@ -21,15 +23,31 @@ import uuid
 from tqdm import tqdm
 from threadpoolctl import threadpool_limits
 
-from . import ProcessPoolExecutor, ThreadPoolExecutor, capacity, _send, _worker
+from . import (
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    capacity,
+    lifetime_peak,
+    _send,
+    _worker,
+)
 from .backend import Context, dsp_scope
+from .errors import PolicyTypeError, PolicyViolation
 from .tensors import TensorContext, tensor_device
 from .lanes import Lanes
 from .isolation import Isolated
 from .control import AdmissionControl, Inbox
-from .memory import Admission, Cost, footprint, high_water, observation
+from .memory import (
+    Admission,
+    Cost,
+    arrays,
+    footprint,
+    observation,
+    reset_high_water,
+)
 from .policy import enforce
 from .placement import Routes
+from .profile import high_water, resident, unavailable
 from .session import coordinator
 from .runtime import audit
 from .utilization import StageQueue, timed
@@ -37,6 +55,7 @@ from .work import Part
 from .transport import pack, Shared
 
 _local = threading.local()
+_PIPE = 65536  # Linux pipe capacity: larger pickles stall the executor feeder
 
 
 @dataclass(frozen=True)
@@ -48,7 +67,7 @@ class Stage:
     executor: str = "auto"
     concurrency: int | None = None
     precision: str = "single"
-    shared: bool = False
+    shared: bool | None = None
     context: bool = False
     resources: tuple = ()
     strict: bool = True
@@ -57,6 +76,7 @@ class Stage:
     affinity: object = None
     timeout: float | None = None
     on_timeout: object = None
+    on_error: object = None
     backend: str = "array"
     dsp: bool = False
     signal_output: object = None
@@ -144,7 +164,11 @@ def _invoke(spec, value, snapshot, next_device, _label):
 
 
 def _compute(spec, value, snapshot, next_device):
-    before = None if hasattr(_worker, "tid") else high_water()
+    before = None
+    if not hasattr(_worker, "tid"):
+        lifetime_peak()
+        reset_high_water()
+        before = high_water()
     if isinstance(value, Shared):
         value = value.load()
     key = (spec.device, spec.precision, spec.backend, spec.dsp)
@@ -171,9 +195,11 @@ def _compute(spec, value, snapshot, next_device):
                 and spec.device == next_device == "cuda"
                 and (payload.host or activity.get("downloads"))
             ):
-                raise TypeError("host transfer between CUDA stages")
+                raise PolicyTypeError("host transfer between CUDA stages")
             if spec.strict and next_device == "cpu" and payload.gpu:
-                raise TypeError("device array passed to CPU stage, use ctx.host()")
+                raise PolicyTypeError(
+                    "device array passed to CPU stage, use ctx.host()"
+                )
     finally:
         if ctx.device == "cuda":
             _send(cuda=ctx.metrics())
@@ -196,6 +222,8 @@ class Item:
     path: tuple = ()
     step: int = 0
     weight: float = 1
+    size: Cost = Cost()
+    sent: float = 0.0
 
     @property
     def following(self):
@@ -223,6 +251,7 @@ class Pipeline:
         self.session = None
         self.pools = {}
         self.running = {}
+        self.surplus = {}
         self.ready = {}
         self.started = time.monotonic()
         self.next_sample = 0
@@ -262,9 +291,15 @@ class Pipeline:
         self.requires_cuda = any(
             self.stages[i].device == "cuda" for i in self.routes.cpu
         )
-        self.memory = Admission(budget, accelerator, interval)
+        self.memory = Admission(
+            budget,
+            accelerator,
+            interval,
+            controller.window * len(self.stages),
+            self.held,
+        )
         self.memory.reserve(self.stages, self.stats, workers)
-        self.handlers = [s.on_timeout for s in self.stages]
+        self.handlers = [(s.on_timeout, s.on_error) for s in self.stages]
         self.affinity = [s.affinity for s in self.stages]
         self.lanes = {
             r["pool"]
@@ -273,7 +308,7 @@ class Pipeline:
             or any(getattr(f, "managed", False) for f in s.resources)
         }
         self.stages = [
-            replace(spec, workspace=None, affinity=None, on_timeout=None)
+            replace(spec, workspace=None, affinity=None, on_timeout=None, on_error=None)
             for spec in self.stages
         ]
 
@@ -304,6 +339,7 @@ class Pipeline:
                 peak_host=0,
                 peak_gpu=0,
                 timeouts=0,
+                errors=0,
                 limit=spec.concurrency or (1 if kind == "cuda" else workers),
             )
         )
@@ -371,23 +407,67 @@ class Pipeline:
             error=error,
         )
         temp = self.directory / "job.tmp"
-        temp.write_text(json.dumps(state), encoding="utf8")
-        temp.replace(self.directory / "job.json")
+        try:
+            temp.write_text(json.dumps(state), encoding="utf8")
+            temp.replace(self.directory / "job.json")
+        except OSError as failure:
+            unavailable(self.directory, failure)
+
+    def held(self):
+        """Bytes of admitted work already in use: payloads here, growth in workers."""
+        total = Cost()
+        queued = (item for q in self.queues for item in q.items())
+        running = (item for _, item in self.running.values())
+        for item in chain(queued, running, self.ready.values()):
+            total += footprint(item.value)
+        for kind, pool in self.pools.items():
+            if kind not in ("process", "isolated"):
+                continue
+            model = self.memory.per_slot[kind].host
+            for lane in pool.workers.values() if isinstance(pool, Lanes) else (pool,):
+                for row in list(lane.profile.rows.values()):
+                    if row.get("phase") == "running":
+                        loading = 0 if row["served_s"] else model
+                        grown = resident(row["pid"]) - row["base"] - loading
+                        total += Cost(max(0, grown))
+        return total
+
+    def ahead(self, kind):
+        """Extra submissions that keep workers fed while the caller holds the iterator.
+
+        The pool itself must bound concurrency, and no controller may revoke its slots.
+        """
+        if kind not in self.surplus:
+            limits = [r["limit"] for r in self.stats if r["pool"] == kind]
+            width = min(max(limits), self.width)
+            workers = self.session.workers if self.session else width
+            rivals = {r["pool"] for r in self.stats} - {"cuda", kind}
+            bounded = (
+                self.controller.control is None
+                and kind not in self.lanes
+                and kind != "isolated"
+                and workers <= width <= min(limits)
+                and (kind == "cuda" or not rivals)
+            )
+            self.surplus[kind] = width if bounded else 0
+        return self.surplus[kind]
 
     def available(self, kind):
         """Reserve real pool slots before removing work from the shared queue."""
+        ahead = self.ahead(kind)
         cuda = kind == "cuda"
         active = sum(r["active"] for r in self.stats if (r["pool"] == "cuda") == cuda)
-        if active >= max(1, self.controller.limit(cuda)):
+        if active >= max(1, self.controller.limit(cuda)) + ahead:
             return False
         rows = [r for r in self.stats if r["pool"] == kind]
-        return sum(r["active"] for r in rows) < max(r["limit"] for r in rows)
+        limit = max(r["limit"] for r in rows)
+        return sum(r["active"] for r in rows) < limit + ahead
 
     def dispatch(self):
         """Prioritize downstream work and cap combined CPU concurrency."""
         for i in reversed(range(len(self.stages))):
             row, spec, q = self.stats[i], self.stages[i], self.queues[i]
-            while q and row["active"] < row["limit"]:
+            while q and row["active"] < row["limit"] + self.ahead(row["pool"]):
                 if not self.available(row["pool"]):
                     break
                 pool = self.pool(row["pool"])
@@ -411,9 +491,15 @@ class Pipeline:
                     and spec.device == "cpu"
                     and footprint(item.value).gpu
                 ):
-                    raise TypeError("device input passed to CPU stage")
-                if spec.shared and not isinstance(item.value, Shared):
-                    item.value = pack(item.value)
+                    raise PolicyTypeError("device input passed to CPU stage")
+                if not isinstance(item.value, Shared) and (
+                    spec.shared
+                    or spec.shared is None
+                    and row["pool"] == "process"
+                    and arrays(item.value) > _PIPE
+                ):
+                    item.value = pack(item.value, snapshot=bool(spec.shared))
+                item.sent = time.monotonic()
                 future = pool.submit(
                     timed,
                     _invoke,
@@ -429,10 +515,26 @@ class Pipeline:
                     **({"key": item.keys[i]} if isinstance(pool, Lanes) else {}),
                     **({"timeout": spec.timeout} if spec.timeout else {}),
                 )
-                if not isinstance(item.value, Shared) and self.handlers[i] is None:
+                if not isinstance(item.value, Shared) and not any(self.handlers[i]):
                     item.value = None
                 self.running[future] = (i, item)
                 row["active"] += 1
+
+    def recover(self, i, item, error):
+        """Replace a failed result, never a policy violation or a lost worker."""
+        on_timeout, on_error = self.handlers[i]
+        value = item.value.load() if isinstance(item.value, Shared) else item.value
+        if isinstance(error, TimeoutError) and on_timeout is not None:
+            self.stats[i]["timeouts"] += 1
+            item.value = on_timeout(value)
+        elif on_error is None or isinstance(
+            error, (PolicyViolation, BrokenExecutor, CancelledError)
+        ):
+            raise error
+        else:
+            self.stats[i]["errors"] += 1
+            item.value = on_error(value, error)
+        return self.stages[i].payload(item.value)
 
     def finish(self, reading, meter):
         """Advance completed futures without waiting for input order."""
@@ -448,18 +550,18 @@ class Pipeline:
         done, _ = wait(futures, timeout=delay, return_when=FIRST_COMPLETED)
         done.discard(reading)
         done.discard(self.controller.signal)
-        for future in done:
+        for future in [f for f in self.running if f in done]:
             i, item = self.running.pop(future)
             self.stats[i]["active"] -= 1
             try:
-                item.value, (worker, held, peak) = self.queues[i].result(future)
-                self.memory.observe(self.stats[i]["pool"], worker, held, peak)
-            except TimeoutError:
-                if self.handlers[i] is None:
-                    raise
-                self.stats[i]["timeouts"] += 1
-                item.value = self.handlers[i](item.value)
-                peak = self.stages[i].payload(item.value)
+                result, (worker, held, peak) = self.queues[i].result(future, item.sent)
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                peak = self.recover(i, item, error)
+            else:
+                item.value = result
+                self.memory.observe(
+                    self.stats[i]["pool"], worker, held, peak, item.size
+                )
             self.stats[i]["peak_host"] = max(self.stats[i]["peak_host"], peak.host)
             self.stats[i]["peak_gpu"] = max(self.stats[i]["peak_gpu"], peak.gpu)
             self.stats[i]["completed"] += 1
@@ -542,10 +644,10 @@ class Pipeline:
                             reading = reader.submit(timed, source.read)
                         if not reading.done():
                             break
-                        value, duration = reading.result()
+                        value, _, duration = reading.result()
                         reading = None
                     else:
-                        value, duration = timed(source.read)
+                        value, _, duration = timed(source.read)
                     self.read_time += duration
                     pending = source.prepare(value)
                     del value
@@ -609,6 +711,7 @@ class Inputs:
             if self.automatic
             else self.estimate(item.value)
         )
+        item.size = item.cost
 
     def fit(self, item, meter, force_cpu=False):
         """Revisit an unadmitted descriptor when headroom changes."""
@@ -696,12 +799,16 @@ def run(  # pylint: disable=too-many-locals
             session.lease(job) if session else nullcontext(),
             tqdm(total=total, disable=not progress, unit=unit) as meter,
         ):
-            yield from job.execute(
-                Inputs(inputs, job, estimate, label, result_key, weight),
-                ordered,
-                meter,
-                job.reader(streaming or job.inbox is not None),
-            )
+            try:
+                yield from job.execute(
+                    Inputs(inputs, job, estimate, label, result_key, weight),
+                    ordered,
+                    meter,
+                    job.reader(streaming or job.inbox is not None),
+                )
+            finally:
+                for future in job.running:
+                    future.cancel()
     except BaseException as exc:
         job.publish(
             (

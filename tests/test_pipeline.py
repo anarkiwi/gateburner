@@ -1,14 +1,18 @@
 """End-to-end bounded execution and range ownership."""
 
+from concurrent.futures.process import BrokenProcessPool
 import json
+import os
 import sys
-from threading import Event
+from pathlib import Path
+from threading import Event, Lock, Thread
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
 import gateburner as gb
+from gateburner import pipeline
 from gateburner.__main__ import main
 
 
@@ -246,3 +250,181 @@ def test_scope(tmp_path):
         pool = session.pool("thread")
         assert pool.submit(gb.current_context).result() is None
         assert not pool.submit(gb.in_stage).result()
+
+
+def test_prefetch(tmp_path):
+    """A suspended caller does not idle the pool or exceed its width."""
+    started = [Event() for _ in range(6)]
+    lock = Lock()
+
+    @gb.stage(executor="thread")
+    def work(index):
+        assert lock.acquire(blocking=False)  # pylint: disable=R1732
+        started[index].set()
+        lock.release()
+        return index
+
+    results = gb.run(range(6), work, workers=1, profile_dir=tmp_path)
+    assert next(results) == 0
+    assert started[1].wait(5)
+    assert list(results) == [1, 2, 3, 4, 5]
+
+
+def test_prefetch_bounds(tmp_path):
+    """Only a pool that enforces its own width may hold queued work."""
+
+    def depth(*stages, workers=2, **options):
+        name = tmp_path / str(len(list(tmp_path.iterdir())))
+        surplus = {}
+        original = pipeline.Pipeline.ahead
+
+        def record(job, kind):
+            surplus[kind] = original(job, kind)
+            return surplus[kind]
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(pipeline.Pipeline, "ahead", record)
+            assert sorted(
+                gb.run([1, 2], *stages, workers=workers, profile_dir=name, **options)
+            ) == [1, 2]
+        return surplus
+
+    def thread(**options):
+        return gb.Stage(abs, executor="thread", **options)
+
+    assert depth(thread()) == {"thread": 2}
+    assert depth(thread(), thread(concurrency=1)) == {"thread": 0}
+    assert depth(thread(), abs) == {"thread": 0, "process": 0}
+    assert depth(thread(affinity=int)) == {"thread": 0}
+    assert depth(thread(), control=gb.Control()) == {"thread": 0}
+
+
+def test_cancel_prefetched(tmp_path, monkeypatch):
+    """Closing the iterator drops submissions that have not started."""
+    seen = []
+    release = Event()
+    running = Event()
+    submitted = []
+    submit = pipeline.ThreadPoolExecutor.submit
+
+    def record(pool, *args, **kwargs):
+        submitted.append(submit(pool, *args, **kwargs))
+        return submitted[-1]
+
+    monkeypatch.setattr(pipeline.ThreadPoolExecutor, "submit", record)
+
+    @gb.stage(executor="thread")
+    def work(index):
+        seen.append(index)
+        if index:
+            if index == 2:
+                running.set()
+            assert release.wait(5)
+        return index
+
+    results = gb.run(range(9), work, workers=2, profile_dir=tmp_path)
+    assert next(results) == 0 and running.wait(5)
+    closer = Thread(target=results.close)
+    closer.start()
+    while not any(f.cancelled() for f in submitted):
+        assert closer.is_alive()
+    release.set()
+    closer.join(5)
+    assert sorted(seen) == [0, 1, 2]
+
+
+def test_lost_profile(tmp_path):
+    """Diagnostics can disappear without discarding results."""
+    directory = tmp_path / "profile"
+    results = gb.run(
+        range(20),
+        gb.Stage(abs, executor="thread"),
+        workers=1,
+        interval=1e-3,
+        ordered=True,
+        profile_dir=directory,
+    )
+    received = [next(results)]
+    directory.rename(tmp_path / "moved")
+    with pytest.warns(RuntimeWarning, match="cannot write profile"):
+        received.extend(results)
+    assert received == list(range(20))
+
+
+def total(samples):
+    """Fail on a negative first sample and widen or exit on request."""
+    if samples[0] == -1:
+        raise ValueError("bad recording")
+    if samples[0] == -2:
+        return samples.astype(np.dtype(samples.dtype.name.replace("32", "64")))
+    if samples[0] == -3:
+        os._exit(1)
+    return int(samples.sum())
+
+
+def substitute(samples, error):
+    """Report the original input alongside its failure."""
+    return samples.size, str(error)
+
+
+@pytest.mark.parametrize("length", [4, 1 << 16])
+def test_recovery(tmp_path, length):
+    """Replace one failure but never absorb a violation or a dead worker."""
+    stage = gb.Stage(total, on_error=substitute)
+    good, bad, wide, dead = (
+        np.full(length, value, np.float32) for value in (1, -1, -2, -3)
+    )
+    results = gb.run(
+        [good, bad, good], stage, workers=1, ordered=True, profile_dir=tmp_path / "ok"
+    )
+    assert list(results) == [length, (length, "bad recording"), length]
+    state = json.loads((tmp_path / "ok/job.json").read_text())
+    assert state["stages"][0]["errors"] == 1
+    assert state["stages"][0]["completed"] == 3
+    with pytest.raises(gb.PolicyViolation, match="double precision"):
+        list(gb.run([wide], stage, workers=1, profile_dir=tmp_path / "wide"))
+    with pytest.raises(BrokenProcessPool):
+        list(gb.run([dead], stage, workers=1, profile_dir=tmp_path / "dead"))
+
+
+def mapped(samples):
+    """Detect a shared mapping and prove that writes stay private."""
+    samples = samples["iq"]
+    samples += 1
+    return "memfd:gateburner" in Path("/proc/self/maps").read_text(encoding="utf8")
+
+
+def test_automatic_sharing(tmp_path):
+    """Map only arrays that exceed a pipe, unless sharing is refused."""
+    large = np.zeros(1 << 16, np.float32)
+    small = large[:16]
+
+    def shared(value, **policy):
+        name = tmp_path / str(len(list(tmp_path.iterdir())))
+        stage = gb.Stage(mapped, **policy)
+        return next(iter(list(gb.run([value], stage, workers=1, profile_dir=name))))
+
+    assert shared({"iq": large})
+    assert not shared({"iq": small}) and not shared({"iq": large}, shared=False)
+    assert not large.any()
+
+
+def allocate(size):
+    """Touch and release a temporary."""
+    return int(np.ones(size, np.uint8)[-1])
+
+
+def test_task_peaks(tmp_path, monkeypatch):
+    """A later task reports its own peak, not the worker's lifetime maximum."""
+    peaks = []
+    observe = pipeline.Admission.observe
+
+    def record(self, kind, worker, held, peak, size):  # pylint: disable=R0913
+        peaks.append(peak.host)
+        observe(self, kind, worker, held, peak, size)
+
+    monkeypatch.setattr(pipeline.Admission, "observe", record)
+    sizes = [64 << 20, 1, 64 << 20]
+    list(gb.run(sizes, allocate, workers=1, ordered=True, profile_dir=tmp_path))
+    assert min(peaks[0], peaks[2]) > 48 << 20
+    assert peaks[1] < 8 << 20

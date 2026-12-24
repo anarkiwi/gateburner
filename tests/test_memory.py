@@ -10,6 +10,52 @@ import gateburner as gb
 from gateburner import memory
 
 
+def _admit(admission, sizes):
+    """Admit until blocked and return the accepted items."""
+    items = [SimpleNamespace(cost=gb.Cost(size), label="") for size in sizes]
+    return [x for n, x in enumerate(items) if admission.admit(x, n, True)]
+
+
+def test_resident_reservations(monkeypatch):
+    """Bytes in use by admitted items are not charged a second time."""
+    used = [0]
+    monkeypatch.setattr(memory, "host_available", lambda: 100 - used[0])
+    admission = memory.Admission(None, None, 1e-9, 8, lambda: gb.Cost(used[0]))
+    for resident in (30, 60, 90):
+        assert _admit(admission, [30])
+        used[0] = resident
+    assert not admission.admit(SimpleNamespace(cost=gb.Cost(30), label=""), 3, True)
+    monkeypatch.setattr(memory, "host_available", lambda: 5)
+    assert admission.capacity().host == 95
+
+
+def test_outlier():
+    """Scale a large peak to smaller inputs and forget it after a window."""
+    admission = memory.Admission(gb.Cost(100), None, 100, 3)
+    admission.free = gb.Cost(100)
+    admission.per_slot["process"] = gb.Cost()
+
+    def observe(size, peak):
+        admission.observe("process", 1, gb.Cost(), gb.Cost(peak), gb.Cost(size))
+
+    observe(40, 80)
+    assert admission.expected(gb.Cost(40)) == gb.Cost(80)
+    assert admission.expected(gb.Cost(4)) == gb.Cost(8)
+    assert admission.expected(gb.Cost(50)) == gb.Cost(80)
+    assert len(_admit(admission, [4] * 20)) == 12
+    for _ in range(3):
+        observe(4, 5)
+    assert admission.expected(gb.Cost(40)) == gb.Cost(40)
+    assert admission.measured == gb.Cost(80)
+
+
+def test_page_cache(monkeypatch):
+    """Clean cache does not exhaust a container's limit."""
+    group = dict(current=95, limit=100, reclaimable=60)
+    monkeypatch.setattr(memory, "memory", lambda: group)
+    assert memory.host_available() == 65
+
+
 def test_payload():
     """Handle aliases, shape-only descriptors, device and host payloads."""
     view = np.empty((2, 3), np.complex64)

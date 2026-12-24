@@ -169,6 +169,10 @@ def inspect_job(args, parser):
             f"mean service {1000*row.get('mean_service_s',0):.2f}ms",
             f"mean wait {1000*row.get('queue_wait_s',0):.2f}ms",
             f"busy {row.get('busy_pct',0):.1f}%",
+            "errors",
+            row.get("errors", 0),
+            "timeouts",
+            row.get("timeouts", 0),
         )
     for kind, state in pools.items():
         print(kind)

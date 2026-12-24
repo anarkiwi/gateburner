@@ -5,10 +5,10 @@ from time import monotonic
 
 
 def timed(fn, *args):
-    """Measure the worker call separately from dispatch and result transport."""
+    """Time the worker call on the system-wide monotonic clock, apart from transport."""
     start = monotonic()
     value = fn(*args)
-    return value, monotonic() - start
+    return value, start, monotonic() - start
 
 
 class StageQueue:
@@ -27,6 +27,10 @@ class StageQueue:
 
     def __len__(self):
         return len(self.pending) + len(self.hold)
+
+    def items(self):
+        """Every item awaiting dispatch."""
+        return [item for _, item in (*self.pending, *self.hold.values())]
 
     def expect(self, index, key):
         """Record order per key before upstream work can reorder arrivals."""
@@ -63,9 +67,10 @@ class StageQueue:
         self.dispatched += 1
         return item
 
-    def result(self, future):
-        """Record successful worker service and return the original result."""
-        value, duration = future.result()
+    def result(self, future, sent):
+        """Record worker service and the wait inside the pool since dispatch."""
+        value, start, duration = future.result()
+        self.waited += max(0.0, start - sent)
         self.completed += 1
         self.service += duration
         self.longest = max(self.longest, duration)

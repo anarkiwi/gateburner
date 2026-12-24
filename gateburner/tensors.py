@@ -6,6 +6,7 @@ from importlib import import_module
 from contextvars import ContextVar
 
 from .backend import ArrayFFT, Context
+from .errors import PolicyRuntimeError, PolicyTypeError
 
 downloading = ContextVar("downloading", default=False)
 
@@ -48,13 +49,13 @@ class TensorContext(Context):
 
     def check_signal(self, samples):
         if not self.xp.is_tensor(samples) or samples.device.type != self.device:
-            raise TypeError(f"expected a resident {self.device} tensor")
+            raise PolicyTypeError(f"expected a resident {self.device} tensor")
         if samples.dtype not in (self.xp.float32, self.xp.complex64):
-            raise TypeError("DSP FFT requires float32 or complex64 samples")
+            raise PolicyTypeError("DSP FFT requires float32 or complex64 samples")
 
     def check_precision(self, dtype):
         if self.single and dtype in (self.xp.float64, self.xp.complex128):
-            raise TypeError("double precision in single precision stage")
+            raise PolicyTypeError("double precision in single precision stage")
 
     def asarray(self, samples, dtype=None):
         """Convert once to the worker's dtype and device."""
@@ -78,7 +79,7 @@ class TensorContext(Context):
             and self.activity is not None
             and self.activity["downloads"]
         ):
-            raise RuntimeError("device round trip after host download")
+            raise PolicyRuntimeError("device round trip after host download")
         flags = getattr(samples, "flags", None)
         if flags is not None and (
             not flags.writeable or min(samples.strides, default=0) < 0
@@ -107,7 +108,7 @@ class TensorContext(Context):
 
     def _frames(self, samples, length, hop):
         if not self.xp.is_tensor(samples) or samples.device.type != self.device:
-            raise TypeError(f"expected a resident {self.device} tensor")
+            raise PolicyTypeError(f"expected a resident {self.device} tensor")
         if samples.ndim == 0 or samples.shape[-1] < length:
             raise ValueError("expected at least one full frame")
         return samples.unfold(-1, length, hop)

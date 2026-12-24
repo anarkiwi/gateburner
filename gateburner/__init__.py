@@ -10,7 +10,6 @@ import multiprocessing
 from operator import index
 import os
 from queue import SimpleQueue
-import resource as usage
 import signal
 import sys
 import time
@@ -22,7 +21,7 @@ import psutil
 from threadpoolctl import threadpool_limits
 from tqdm import tqdm
 
-from .profile import Profile
+from .profile import Profile, high_water, resident
 
 _worker = threading.local()
 
@@ -37,11 +36,17 @@ def in_stage():
     return getattr(_worker, "in_stage", False)
 
 
+def lifetime_peak():
+    """Peak RSS of this process across the per-task counter resets."""
+    _worker.high_water = max(getattr(_worker, "high_water", 0), high_water())
+    return _worker.high_water
+
+
 def _send(**fields):
     if hasattr(_worker, "tid"):
         fields["tid"] = _worker.tid
     elif fields.get("phase") in ("done", "failed"):
-        fields["high_water"] = usage.getrusage(usage.RUSAGE_SELF).ru_maxrss * 1024
+        fields["high_water"] = lifetime_peak()
     payload = json.dumps({"pid": os.getpid(), **fields}, ensure_ascii=True)
     try:
         _worker.writer.send(payload.encode())
@@ -124,6 +129,7 @@ def _run(fn, args, kwargs, task, label):
         updated=now,
         detail="",
         error=None,
+        **({} if hasattr(_worker, "tid") else {"base": resident()}),
     )
     try:
         result = fn(*args, **kwargs)
@@ -326,6 +332,7 @@ def __getattr__(name):
         ("flow", ("map", "batches", "follow", "scatter", "reduce_run", "Checkpoint")),
         ("pipeline", ("Stage", "stage", "run")),
         ("session", ("Session",)),
+        ("errors", ("PolicyViolation",)),
         ("dsp", ("DSP",)),
         ("memory", ("Cost", "resource", "footprint")),
         ("work", ("Part", "partition")),

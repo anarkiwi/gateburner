@@ -9,7 +9,7 @@ from gateburner.__main__ import bottlenecks
 
 
 def test_depth(monkeypatch):
-    """Two inputs wait one and three seconds, including an undispatched input."""
+    """Charge waits before dispatch, inside the pool and without any dispatch."""
     ticks = iter([0, 1, 1, 2, 3, 4])
     monkeypatch.setattr(utilization, "monotonic", lambda: next(ticks))
     queue = utilization.StageQueue()
@@ -17,10 +17,10 @@ def test_depth(monkeypatch):
     queue.append(5)
     future = Future()
     future.set_result(utilization.timed(abs, queue.popleft()))
-    assert queue.result(future) == 12
+    assert queue.result(future, 1) == 12
     data = queue.metrics(4, 2)
-    assert data["queue_peak"] == 2 and data["queue_mean"] == 1
-    assert data["queue_wait_s"] == 1
+    assert data["queue_peak"] == 2 and data["queue_mean"] == 1.25
+    assert data["queue_wait_s"] == 2
     assert data["mean_service_s"] == data["max_service_s"] == 1
     assert data["busy_pct"] == 12.5
 
