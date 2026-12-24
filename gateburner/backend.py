@@ -8,6 +8,7 @@ from importlib import import_module
 from operator import index
 
 from .instrument import measure
+from .errors import PolicyRuntimeError, PolicyTypeError
 
 active_dsp = ContextVar("active_dsp", default=None)
 
@@ -19,7 +20,7 @@ class _UnroutedFFT:
 
     @staticmethod
     def __ua_function__(method, args, kwargs):
-        raise RuntimeError(f"unrouted CPU FFT {method.__name__}: use ctx.fft")
+        raise PolicyRuntimeError(f"unrouted CPU FFT {method.__name__}: use ctx.fft")
 
 
 @contextmanager
@@ -79,7 +80,9 @@ class ArrayFFT:
         if required and (
             required != self.context.device or self.context.precision != "single"
         ):
-            raise RuntimeError(f"DSP stage requires single precision FFT on {required}")
+            raise PolicyRuntimeError(
+                f"DSP stage requires single precision FFT on {required}"
+            )
         if required or self.context.dsp:
             self.context.check_signal(samples)
         else:
@@ -162,9 +165,9 @@ class Context:
     def check_signal(self, samples):
         """Require native single precision before launching an FFT."""
         if not isinstance(samples, self.xp.ndarray):
-            raise TypeError(f"expected a resident {self.device} array")
+            raise PolicyTypeError(f"expected a resident {self.device} array")
         if samples.dtype not in (self.xp.float32, self.xp.complex64):
-            raise TypeError("DSP FFT requires float32 or complex64 samples")
+            raise PolicyTypeError("DSP FFT requires float32 or complex64 samples")
 
     @property
     def single(self):
@@ -176,7 +179,7 @@ class Context:
     def check_precision(self, dtype):
         """Enforce the active stage precision without casting its inputs."""
         if self.single and self.xp.dtype(dtype).char in "dDgG":
-            raise TypeError("double precision in single precision stage")
+            raise PolicyTypeError("double precision in single precision stage")
 
     def _stream(self):
         return self.xp.cuda.get_current_stream()
@@ -214,7 +217,7 @@ class Context:
 
     def _frames(self, samples, length, hop):
         if not isinstance(samples, self.xp.ndarray):
-            raise TypeError(f"expected a resident {self.device} array")
+            raise PolicyTypeError(f"expected a resident {self.device} array")
         view = self.xp.lib.stride_tricks.sliding_window_view(samples, length, axis=-1)
         return view[..., ::hop, :]
 
@@ -244,7 +247,7 @@ class Context:
         )
         if self.activity is not None:
             if upload and self.strict and self.activity["downloads"]:
-                raise RuntimeError("device round trip after host download")
+                raise PolicyRuntimeError("device round trip after host download")
         result = self.xp.asarray(samples, dtype=dtype)
         if upload:
             if self.activity is not None:

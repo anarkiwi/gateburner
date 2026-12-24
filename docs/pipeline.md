@@ -140,7 +140,10 @@ The framework limits loaded native thread pools during iteration. Set BLAS and
 OpenMP thread variables before launching Python for libraries loaded later.
 Avoid overlapping independent runs in the same process and nested pools.
 
-A shared process stage receives protocol 5 buffers through Linux memfd and a
+Process stages receive NumPy arrays larger than a 64 KiB pipe through shared
+memory automatically, inside nested lists, tuples and dictionaries. Set
+`shared=True` to detach every input and let a producer reuse its buffers, or
+`shared=False` to always pickle. A shared process stage receives protocol 5 buffers through Linux memfd and a
 private mapping. The preceding thread snapshots buffers before returning, so a
 serial detector may reuse them immediately. This copies each contiguous plane
 once into shared storage. The coordinator must be accessible via /proc from its
@@ -167,6 +170,24 @@ footprint for opaque objects. Put transient scratch in `ctx.workspace`.
 Treat cached objects as worker-owned. A process factory must be importable.
 Runtime stage checks are on by default. See [kernel policy](checks.md).
 
+## Recovering failed inputs
+
+An exception in a stage ends the run. Set `on_error` to replace the result of
+that input instead. The coordinator calls it with the stage input and the
+exception, and the return value continues to the next stage.
+
+```python
+def skip(path, error):
+    return {"path": path, "error": str(error)}
+
+stage = gb.Stage(analyse, on_error=skip)
+```
+
+Policy violations always end the run and derive from `gb.PolicyViolation`. This
+covers wide dtypes, forbidden transfers and allocation ceilings. A lost worker
+also ends the run. `on_timeout` takes precedence for deadlines. The coordinator
+keeps the input until the stage finishes. `job.json` counts `errors` per stage.
+
 ## Admission and diagnostics
 
 Gateburner estimates array payloads from nbytes or shape and element width,
@@ -188,8 +209,12 @@ retries a failed kernel with possible side effects.
 The scheduler budgets declared replicas alongside the first path and limits
 pool widths to fit. It tracks held resources and scratch, samples host and
 cgroup headroom and queries device free bytes plus reusable CuPy blocks at
-the profiling interval. Later automatic admissions use observed output bytes,
-process RSS high-water growth and per-call CuPy peaks as concurrency limits.
+the profiling interval. Later automatic admissions use recent output bytes,
+per-task RSS peaks and per-call CuPy peaks as concurrency limits. A peak from
+a larger input is scaled down in proportion to the estimate and expires after
+one window of results. Headroom counts inactive page cache as free and does
+not charge admitted payloads or worker growth twice. Scratch inside thread and
+CUDA stages is not attributed, so admission stays conservative there.
 RSS growth is unavailable per thread. A peak on a different input is not a
 proof of the next item's size. See [GPU counters](gpu.md) for attribution.
 
@@ -200,12 +225,22 @@ budget includes declared resources. Account separately for opaque caches and
 worker startup overhead. Admission cannot guarantee a physical memory bound
 for unobserved temporaries, inaccurate estimates or competing processes.
 
+A pool queues up to one extra item per worker, within the window and admission
+budget, so workers stay busy while the caller handles a result. This applies
+when the pool alone bounds concurrency: one CPU pool kind, no stage narrower
+than the pool, and no affinity, managed resources, timeouts or `control`. The
+CUDA pool qualifies independently. `active` counts these queued submissions and
+`queue_wait_s` includes their time in the pool. A later stage is dispatched only
+when the caller asks for the next result.
+
 The default window is twice the worker count. Completed results awaiting ordered
 delivery still occupy their slots and reservations. Keep source items small as
 one pending descriptor may be inspected before admission. Use `streaming=True`
 for a blocking input iterator. One reader thread overlaps the next read with
 processing. Reads must be interruptible by the application or have a timeout
 because shutdown drains the reader. Close abandoned iterators explicitly.
+
+Losing the profile directory raises a RuntimeWarning and does not stop the run.
 
 The printed root directory accepts `gateburner status`, `workers`, `memory`,
 `explain` and `stack`. Use `--json` for the combined scheduler and pool snapshots.

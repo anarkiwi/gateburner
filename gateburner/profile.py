@@ -1,10 +1,12 @@
 """Parent-side sampling of process pools on Linux."""
 
 import json
+import os
 import socket
 import sys
 import threading
 import time
+import warnings
 from logging import getLogger
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -12,6 +14,8 @@ from pathlib import Path
 import psutil
 
 from .gpu import Devices
+
+_PAGE = os.sysconf("SC_PAGE_SIZE")
 
 
 def activity(row, now):
@@ -32,14 +36,34 @@ def memory(root=Path("/sys/fs/cgroup")):
     """Read visible cgroup v2 counters, which may include unrelated jobs."""
     try:
         events = (root / "memory.events").read_text(encoding="ascii").split()
+        stat = (root / "memory.stat").read_text(encoding="ascii").split()
         limit = (root / "memory.max").read_text(encoding="ascii").strip()
         return dict(
             current=int((root / "memory.current").read_text(encoding="ascii")),
             limit=None if limit == "max" else int(limit),
+            reclaimable=int(stat[stat.index("inactive_file") + 1]),
             oom_kill=int(events[events.index("oom_kill") + 1]),
         )
     except (OSError, ValueError, IndexError):
         return {}
+
+
+def resident(pid="self"):
+    """RSS in bytes, or zero after exit."""
+    try:
+        with open(f"/proc/{pid}/statm", encoding="ascii") as stream:
+            return int(stream.read().split()[1]) * _PAGE
+    except (OSError, IndexError):
+        return 0
+
+
+def high_water():
+    """Peak RSS since the last reset. Unlike ru_maxrss it excludes the spawning parent."""
+    with open("/proc/self/status", encoding="ascii", errors="replace") as stream:
+        for line in stream:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    return 0
 
 
 def update_cpu(row, now, used):
@@ -115,6 +139,11 @@ def descendants(owner, rows):
                 continue
 
 
+def unavailable(directory, error):
+    """Report lost diagnostics without failing the job. Python shows each message once."""
+    warnings.warn(f"cannot write profile {directory}: {error}", RuntimeWarning, 2)
+
+
 class Profile:
     """Drain task events independently of futures and sample on a fixed cadence."""
 
@@ -179,6 +208,13 @@ class Profile:
         temp.replace(self.path)
         history.emit(getLogger().makeRecord("profile", 20, "", 0, data, (), None))
 
+    def attempt(self, history, finished):
+        """Keep draining worker events when the profile directory is unavailable."""
+        try:
+            self.publish(history, finished)
+        except OSError as error:
+            unavailable(self.directory, error)
+
     def run(self):
         """Keep sampling even with no worker events."""
         history = RotatingFileHandler(
@@ -192,7 +228,7 @@ class Profile:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self.publish(history, False)
+                    self.attempt(history, False)
                     deadline = time.monotonic() + self.interval
                     continue
                 self.reader.settimeout(remaining)
@@ -201,7 +237,7 @@ class Profile:
                 except TimeoutError:
                     continue
                 if not data:
-                    self.publish(history, True)
+                    self.attempt(history, True)
                     return
                 self.event(json.loads(data))
         finally:

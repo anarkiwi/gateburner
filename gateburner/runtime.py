@@ -9,6 +9,7 @@ import sys
 from weakref import ref
 
 from .tensors import downloading
+from .errors import PolicyRuntimeError, PolicyTypeError
 
 _LIBRARIES = {
     "numpy",
@@ -56,7 +57,9 @@ def _check(value):
     if type(value).__module__.partition(".")[0] in {"numpy", "cupy", "torch"}:
         dtype = getattr(value, "dtype", None)
         if dtype is not None and str(dtype).rsplit(".", 1)[-1] in _WIDE:
-            raise TypeError(f"wide intermediate {dtype} in single precision stage")
+            raise PolicyTypeError(
+                f"wide intermediate {dtype} in single precision stage"
+            )
 
 
 class _Watch:
@@ -90,7 +93,7 @@ class _Watch:
             return
         key = id(source)
         if key in self.copies and self.copies[key]() is source:
-            raise RuntimeError("repeated array copy of the same source")
+            raise PolicyRuntimeError("repeated array copy of the same source")
         try:
             self.copies[key] = ref(source)
         except TypeError:
@@ -110,7 +113,7 @@ class _Watch:
                 and self.cuda
                 and self.strict
             ):
-                raise RuntimeError(f"untracked device operation {name}")
+                raise PolicyRuntimeError(f"untracked device operation {name}")
         elif event == "call" and self.cuda:
             module = _module(frame)
             name = frame.f_code.co_name
@@ -122,14 +125,14 @@ class _Watch:
                     and name not in {"fftshift", "ifftshift", "fftfreq", "rfftfreq"}
                 )
             ):
-                raise RuntimeError(f"CPU transform {module}.{name}")
+                raise PolicyRuntimeError(f"CPU transform {module}.{name}")
             if (
                 self.strict
                 and module == "cupy"
                 and name == "asnumpy"
                 and _project(frame.f_back)
             ):
-                raise RuntimeError("untracked device operation asnumpy")
+                raise PolicyRuntimeError("untracked device operation asnumpy")
 
 
 def _torch_mode(watch):
@@ -152,7 +155,7 @@ def _torch_mode(watch):
                 watch.strict and name.startswith("aten::_to_copy")
             )
             if watch.cuda and guarded and not result.is_cuda and not downloading.get():
-                raise RuntimeError(f"CPU tensor operation {name}")
+                raise PolicyRuntimeError(f"CPU tensor operation {name}")
             return result
 
     return Guard()

@@ -239,7 +239,8 @@ def test_frontier(tmp_path, workers):
 
 def test_directional_halos():
     """Split children inherit aligned reads without duplicating ownership."""
-    first, last = partition([range(13)], size=8, overlap=(0, 3), alignment=2, minimum=2)
+    parts = partition([range(13)], size=8, overlap=(0, 3), alignment=2, minimum=2)
+    first, last = list(parts)
     assert first.read_range == (0, 12)
     assert last.read_range == (8, 13)
     left, right = first.split()

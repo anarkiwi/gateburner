@@ -15,6 +15,11 @@ class Shared:
     metadata: bytes
     spans: list
 
+    @property
+    def nbytes(self):
+        """Resident shared bytes."""
+        return self.spans[-1][1]
+
     def load(self):
         """Reconstruct arrays with private copy-on-write mappings."""
         with open(self.path, "rb") as stream:
@@ -22,12 +27,12 @@ class Shared:
         return pickle.loads(self.metadata, buffers=(view[a:b] for a, b in self.spans))
 
 
-def pack(value):
-    """Snapshot protocol 5 buffers for the lifetime of the returned object."""
+def pack(value, *, snapshot=True):
+    """Place protocol 5 buffers in shared memory, detaching other values on request."""
     buffers = []
     metadata = pickle.dumps(value, protocol=5, buffer_callback=buffers.append)
     if not any(buf.raw().nbytes for buf in buffers):
-        return pickle.loads(metadata, buffers=buffers)
+        return pickle.loads(metadata, buffers=buffers) if snapshot else value
     fd = os.memfd_create("gateburner")
     spans = []
     try:

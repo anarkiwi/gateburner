@@ -106,9 +106,15 @@ def test_cgroup(tmp_path):
         ("events", "oom 3\noom_kill 2"),
         ("current", "99"),
         ("max", "123"),
+        ("stat", "anon 9\ninactive_file 40"),
     ):
         (tmp_path / f"memory.{name}").write_text(value, encoding="ascii")
-    assert memory(tmp_path) == {"current": 99, "limit": 123, "oom_kill": 2}
+    assert memory(tmp_path) == {
+        "current": 99,
+        "limit": 123,
+        "reclaimable": 40,
+        "oom_kill": 2,
+    }
 
 
 def test_invalid(tmp_path):

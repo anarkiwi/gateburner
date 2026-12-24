@@ -1,17 +1,18 @@
 """Array payload estimates, measured peaks and per-worker storage."""
 
+from collections import deque
 from dataclasses import dataclass
 from functools import wraps
 import math
 import os
-import resource as usage
 import sys
 import threading
 import time
 
 import psutil
 
-from .profile import memory
+from .errors import PolicyTypeError
+from .profile import high_water, memory
 from .lanes import acquire
 
 
@@ -89,7 +90,7 @@ def footprint(value, *, single=False):
             in {"float64", "complex128", "float128", "complex256"}
         ):
             location = _location(value, leaf, set())
-            raise TypeError(
+            raise PolicyTypeError(
                 f"double precision output from single precision stage: "
                 f"output{location} has dtype {dtype}"
             )
@@ -143,17 +144,30 @@ def retained(contexts):
 
 
 def host_available():
-    """Headroom inside both physical and visible cgroup limits."""
+    """Headroom in physical and cgroup limits, counting inactive page cache as free."""
     available = psutil.virtual_memory().available
     group = memory()
     if group.get("limit") is not None:
-        available = min(available, max(0, group["limit"] - group["current"]))
+        used = max(0, group["current"] - group["reclaimable"])
+        available = min(available, max(0, group["limit"] - used))
     return available
 
 
-def high_water():
-    """Linux peak RSS in bytes."""
-    return usage.getrusage(usage.RUSAGE_SELF).ru_maxrss * 1024
+def arrays(value):
+    """Host bytes in NumPy arrays, which support protocol 5 buffer handoff."""
+    numpy = sys.modules.get("numpy")
+    if numpy is None:
+        return 0
+    return sum(x.nbytes for x in _leaves(value, set()) if isinstance(x, numpy.ndarray))
+
+
+def reset_high_water():
+    """Restart the kernel's peak RSS counter at the current RSS where permitted."""
+    try:
+        with open("/proc/self/clear_refs", "w", encoding="ascii") as stream:
+            stream.write("5")
+    except OSError:
+        pass
 
 
 def observation(before, output, contexts, gpu_peak):
@@ -166,12 +180,20 @@ def observation(before, output, contexts, gpu_peak):
     )
 
 
+def _scaled(peak, size, seen):
+    """Shrink a peak for a smaller input. Fixed overheads forbid scaling up."""
+    return peak * size // seen if size < seen else peak
+
+
 class Admission:
     """Limit simultaneous paths by reservations, observed peaks and free memory."""
 
-    def __init__(self, budget, device, interval):
+    def __init__(self, budget, device, interval, window, held=Cost):
         self.device = device
         self.interval = interval
+        self.held = held
+        self.recent = deque(maxlen=window)
+        self.used = Cost()
         self.free = self.headroom()
         self.estimators = ()
         self.budget = budget or self.free
@@ -182,25 +204,34 @@ class Admission:
         self.per_slot = {}
         self.slots = {}
         self.declared = Cost()
-        self.used = Cost()
         self.measured = Cost()
         self.blocked = ""
         self.splits = 0
 
     def headroom(self):
-        """Count reusable CuPy pool blocks as available on the selected device."""
+        """Free bytes, reusable device pool blocks and reservations already in use.
+
+        Admission subtracts whole reservations from this figure, so bytes that running
+        items already occupy are added back up to the reserved total.
+        """
         gpu = 0
         if self.device is not None:
             xp = self.device.xp
             gpu = (
                 xp.cuda.mem_get_info()[0]
+                + xp.cuda.memory_reserved()
+                - xp.cuda.memory_allocated()
                 if xp is sys.modules.get("torch")
                 else (
                     xp.cuda.runtime.memGetInfo()[0]
                     + xp.get_default_memory_pool().free_bytes()
                 )
             )
-        return Cost(host_available(), gpu)
+        held = self.held()
+        return Cost(
+            host_available() + min(held.host, self.used.host),
+            gpu + min(held.gpu, self.used.gpu),
+        )
 
     @property
     def persistent(self):
@@ -239,8 +270,21 @@ class Admission:
         for row in rows:
             row["limit"] = min(row["limit"], counts[row["pool"]])
 
-    def observe(self, kind, worker, held, peak):
-        """Account additional cached arrays above the reservation for one replica."""
+    def expected(self, size):
+        """Raise an estimate to recent peaks, scaled down from larger inputs."""
+        result = size
+        for seen, peak in self.recent:
+            result = result.peak(
+                Cost(
+                    _scaled(peak.host, size.host, seen.host),
+                    _scaled(peak.gpu, size.gpu, seen.gpu),
+                )
+            )
+        return result
+
+    def observe(self, kind, worker, held, peak, size):  # pylint: disable=R0913
+        """Record a peak and cached arrays above the reservation for one replica."""
+        self.recent.append((size, peak))
         previous = self.workers.get(worker, Cost())
         self.workers[worker] = held.available(self.per_slot[kind])
         self.cached = self.cached.available(previous) + self.workers[worker]
@@ -291,7 +335,7 @@ class Admission:
         limit = self.capacity()
         request = item.cost
         if automatic:
-            peak = self.measured
+            peak = self.expected(request)
             request = request.peak(
                 Cost(min(peak.host, limit.host), min(peak.gpu, limit.gpu))
             )
