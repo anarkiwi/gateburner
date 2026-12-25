@@ -162,8 +162,12 @@ def _identified(fn, scope):
 
 
 def _absorb(state, fn, seen):
-    """Hash what compiling ``fn`` freezes into machine code."""
+    """Hash what compiling ``fn`` freezes into machine code.
+
+    That includes module names, which a cached build imports to find its globals.
+    """
     seen.add(fn)
+    state.update(f"{fn.__module__}:{fn.__globals__.get('__name__')}".encode())
     state.update(marshal.dumps(fn.__code__, 2) + repr(fn.__defaults__).encode())
     names, scope = _names(fn.__code__), fn.__globals__
     values = {name: scope[name] for name in names if name in scope}

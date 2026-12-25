@@ -203,7 +203,7 @@ def test_a_hand_written_loop_calls_sources():
 
 def _load(name, text, **scope):
     """The function ``name`` that ``text`` defines over ``scope``."""
-    scope["__name__"] = __name__
+    scope.setdefault("__name__", __name__)
     exec(compile(text, __file__, "exec"), scope)  # pylint: disable=exec-used
     return scope[name]
 
@@ -257,6 +257,16 @@ def test_the_cache_key_covers_whatever_is_frozen_in(make, first, second):
 
     assert key(first) != key(second)
     assert key(first) == key(first)
+
+
+def test_the_cache_key_names_the_module():
+    """A cached build imports its module, which another loader may have named."""
+    text = "def f(x):\n    return x\n"
+    keys = {
+        host(_load("f", text, __name__=name)).py_func.__qualname__
+        for name in (__name__, "loaded_elsewhere")
+    }
+    assert len(keys) == 2
 
 
 CALLER = """
