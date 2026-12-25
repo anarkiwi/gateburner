@@ -47,8 +47,9 @@ unchanged.
 - Import `nextafter`, `fmin` and `fmax` from `gateburner.kernels`. Numba's bundled CUDA
   target rejects NumPy's versions and the builtin `min` and `max`.
 - Module-level arrays are compiled in as constants. CUDA caps constant data at 64 KB per
-  kernel. `numba-cuda` shares arrays over 1 KB as one device array instead. The bundled
-  target cannot, so pass large tables as arguments there.
+  kernel. Past that, call `share(table)` to give `numba-cuda` one device array instead. A
+  kernel using a shared table compiles again in every process, since it cannot be cached
+  on disk. The bundled target cannot share, so pass large tables as arguments there.
 
 `sources(module)` lists what a project registered, for its own lint.
 

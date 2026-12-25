@@ -19,6 +19,7 @@ from gateburner.kernels import Kernel, fmax, fmin, grid, host, nextafter, source
 GAIN = 3.0
 TABLE = np.arange(1 << 14, dtype=np.float64)
 SMALL = np.arange(8.0)
+kernels.share(TABLE)
 DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)]
 
 
@@ -367,6 +368,15 @@ def test_tables_reach_the_device(ctx):
         out = ctx.xp.zeros(100)
         ctx.launch(Kernel(body, wide=("out",)), 100, out)
         np.testing.assert_array_equal(ctx.host(out), expected)
+
+
+@pytest.mark.cuda
+def test_only_a_shared_table_costs_the_disk_cache():
+    """Constants stay cacheable, so sharing is the caller's choice."""
+    external = cuda.implementation != "Built-in"
+    for body, captures in ((_small, False), (_lookup, external)):
+        cache = getattr(Kernel(body).entry("cuda"), "_cache")
+        assert (type(cache).__name__ == "NullCache") is captures
 
 
 def test_sources_are_listed_by_module():

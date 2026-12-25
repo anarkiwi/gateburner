@@ -33,7 +33,6 @@ nextafter, fmin, fmax = np.nextafter, np.fmin, np.fmax
 
 _INTRINSICS = {id(fn): fn.__name__ for fn in (nextafter, fmin, fmax)}
 _FROZEN = (bool, int, float, complex, str, bytes, type(None), np.generic)
-_TABLE_BYTES = 1 << 10
 _LOCK = RLock()
 _SOURCES = {}
 _IDENTITY = {}
@@ -108,6 +107,17 @@ def device(built):
             _IDENTITY[compiled] = _IDENTITY[built]
             _DEVICE[built] = compiled
         return _DEVICE[built]
+
+
+def share(*tables):
+    """Give device code one array per table in place of constants in each function.
+
+    Constant data is capped per CUDA kernel. A kernel reaching a shared table is not
+    cached on disk, so share only those that would pass the cap. Numba's bundled target
+    cannot capture an array and keeps the constants.
+    """
+    for table in tables:
+        _TABLES.setdefault(id(table), (table, None))
 
 
 def _cuda():
@@ -237,14 +247,10 @@ def _shared(fn, scope):
 
 
 def _device_table(cuda, table):
-    """Share a large table as one device array, where the target can capture one.
-
-    Constant data is capped per kernel and frozen into every function that reads it.
-    Numba's bundled target has no alternative; ``numba-cuda`` does.
-    """
-    if table.nbytes <= _TABLE_BYTES or cuda.implementation == "Built-in":
+    """The device array of a shared table, where the target can capture one."""
+    if id(table) not in _TABLES or cuda.implementation == "Built-in":
         return table
-    if id(table) not in _TABLES:
+    if _TABLES[id(table)][1] is None:
         _TABLES[id(table)] = table, cuda.to_device(table)
     return _TABLES[id(table)][1]
 
