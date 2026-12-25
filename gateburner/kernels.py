@@ -39,6 +39,7 @@ _SOURCES = {}
 _IDENTITY = {}
 _DEVICE = {}
 _TABLES = {}
+_SCOPES = {}
 _CAPTURING = set()
 
 
@@ -219,7 +220,20 @@ def _device_scope(fn):
             if value in _SOURCES:
                 scope[name] = value = device(value)
             captures |= value in _CAPTURING
-    return scope, captures
+    return _shared(fn, scope), captures
+
+
+def _shared(fn, scope):
+    """One namespace for all of a module's device functions, where they agree.
+
+    The simulator locks and rewrites a function's namespace on every call that finds
+    no other call in it, which nested calls over a common one avoid.
+    """
+    common = _SCOPES.setdefault(id(fn.__globals__), (fn.__globals__, {}))[1]
+    if any(common.get(name, value) is not value for name, value in scope.items()):
+        return scope
+    common.update(scope)
+    return common
 
 
 def _device_table(cuda, table):
