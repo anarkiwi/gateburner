@@ -92,6 +92,10 @@ class TensorContext(Context):
                 self.activity["uploads"] += 1
         return result
 
+    def launch(self, kernel, count, *args, block=64):
+        """Numba kernels take NumPy or CuPy arrays, which this context does not hold."""
+        raise TypeError("Numba kernels require an array context")
+
     def host(self, array):
         """Detach an output and synchronize a device download."""
         token = downloading.set(True)

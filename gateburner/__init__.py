@@ -36,6 +36,11 @@ def in_stage():
     return getattr(_worker, "in_stage", False)
 
 
+def thread_allowance():
+    """Threads a compiled kernel may use here, or None outside a worker."""
+    return getattr(_worker, "threads", 1 if in_stage() else None)
+
+
 def lifetime_peak():
     """Peak RSS of this process across the per-task counter resets."""
     _worker.high_water = max(getattr(_worker, "high_water", 0), high_water())
@@ -69,9 +74,11 @@ def _initialize(parent, threads, initializer, *args):
             "OPENBLAS_NUM_THREADS",
             "MKL_NUM_THREADS",
             "NUMEXPR_NUM_THREADS",
+            "NUMBA_NUM_THREADS",
         ):
             os.environ[name] = str(threads)
         _worker.limits = threadpool_limits(limits=threads)
+        _worker.threads = threads
     if initializer is not None:
         initializer(*args)
 
@@ -101,6 +108,7 @@ def _start(writer, directory, initializer, args):
         fd=_worker.stack.fileno(),
     )
     _worker.limits = threadpool_limits(limits=1)
+    _worker.threads = 1
     if initializer:
         initializer(*args)
 
@@ -338,6 +346,7 @@ def __getattr__(name):
         ("work", ("Part", "partition")),
         ("tensors", ("TensorContext",)),
         ("backend", ("Context",)),
+        ("kernels", ("Kernel",)),
     ):
         if name in names:
             value = getattr(import_module(f".{module}", __name__), name)

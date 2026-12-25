@@ -255,6 +255,44 @@ class Context:
             self.uploaded += result.nbytes
         return result
 
+    def launch(self, kernel, count, *args, block=64):
+        """Run a :class:`~gateburner.kernels.Kernel` over ``count`` items on resident arrays.
+
+        Results are written in place. A CUDA launch joins the current stream and
+        returns before it completes. ``block`` is its thread count per block. Float
+        arguments take the context's precision unless the kernel names them wide.
+        """
+        count = index(count)
+        if count < 0 or index(block) < 1:
+            raise ValueError("expected nonnegative count and positive block")
+        if len(args) != len(kernel.names):
+            raise TypeError(f"{kernel.name} takes {', '.join(kernel.names)}")
+        args = [
+            (
+                self.real(value)
+                if isinstance(value, float) and name not in kernel.wide
+                else value
+            )
+            for name, value in zip(kernel.names, args)
+        ]
+        for name, value in zip(kernel.names, args):
+            if not hasattr(value, "dtype") or not getattr(value, "ndim", 0):
+                continue
+            if not isinstance(value, self.xp.ndarray):
+                raise PolicyTypeError(
+                    f"{name}: expected a resident {self.device} array"
+                )
+            if name not in kernel.wide:
+                self.check_precision(value.dtype)
+        if not count:
+            return
+        if self.device == "cuda":
+            stream = import_module("numba.cuda").external_stream(self._stream().ptr)
+            grid = -(-count // block)
+            kernel.entry("cuda")[grid, block, stream](*args, count)
+        else:
+            kernel.run(count, *args)
+
     def host(self, array):
         """Materialize a CPU array, synchronizing the device if necessary."""
         if self.device == "cpu":
