@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gateburner"
-version = "0.5.0"
+version = "0.6.0"
 description = "Bounded Linux CPU and GPU pipelines with live worker and memory diagnostics"
 readme = "README.md"
 license = "Apache-2.0"
@@ -24,8 +24,9 @@ gateburner = "gateburner.__main__:main"
 dsp = ["numpy>=2", "scipy>=1.13"]
 dev = ["gateburner[test]", "build", "twine"]
 gpu = ["nvidia-ml-py"]
+numba = ["gateburner[dsp]", "numba>=0.60"]
 isolate = ["pebble>=5.2.3"]
-test = ["pytest", "pytest-cov>=7.1.0", "pytest-xdist", "black", "pylint>=4.2.0", "pysayme[churn]>=0.15", "gateburner[dsp,isolate]"]
+test = ["pytest", "pytest-cov>=7.1.0", "pytest-xdist", "black", "pylint>=4.2.0", "pysayme[churn]>=0.15", "gateburner[dsp,isolate,numba]"]
 
 [tool.setuptools.packages.find]
 include = ["gateburner*"]
@@ -44,6 +45,7 @@ disable = ["use-dict-literal", "too-many-instance-attributes", "too-many-argumen
 [tool.pytest.ini_options]
 pythonpath = ["."]
 addopts = "--no-pysayme"
+markers = ["cuda: requires a CUDA device"]
 
 [tool.coverage.run]
 concurrency = ["multiprocessing", "thread"]

@@ -26,6 +26,6 @@ if __name__ == "__main__":
 Install the appropriate CuPy build for CUDA. The GPU extra enables NVML telemetry.
 Use a fresh profile directory for each run. Install the dev extra and run `gateburner check` for kernel checks.
 
-[Migration guide](docs/migration.md) · [Pipeline API](docs/pipeline.md) · [Stage checks](docs/checks.md) · [GPU counters](docs/gpu.md) · [Kernel development](docs/backend.md) · [Profiling](docs/profiling.md) · [PySayMe](docs/efficiency.md) · [Releases](docs/release.md)
+[Migration guide](docs/migration.md) · [Pipeline API](docs/pipeline.md) · [Stage checks](docs/checks.md) · [GPU counters](docs/gpu.md) · [Kernel development](docs/backend.md) · [Profiling](docs/profiling.md) · [PySayMe](docs/efficiency.md) · [Releases](docs/release.md) · [Numba kernels](docs/kernels.md)
 
 [Runtime audit](docs/runtime.md) · [Workspace estimates](docs/workspace.md) · [Utilization](docs/utilization.md)
