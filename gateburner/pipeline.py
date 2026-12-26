@@ -14,10 +14,12 @@ import inspect
 from itertools import chain
 import json
 import math
+from operator import index
 from pathlib import Path
 import sys
 import threading
 import time
+import traceback
 import uuid
 
 from tqdm import tqdm
@@ -32,6 +34,7 @@ from . import (
     _worker,
 )
 from .backend import Context, dsp_scope
+from .coalesce import Batch, Coalesce, Gather, Merger, out_of_memory
 from .errors import PolicyTypeError, PolicyViolation
 from .tensors import TensorContext, tensor_device
 from .lanes import Lanes
@@ -52,10 +55,20 @@ from .session import coordinator
 from .runtime import audit
 from .utilization import StageQueue, timed
 from .work import Part
-from .transport import pack, Shared
+from .transport import PIPE, Arena, Shared, hold, pack
 
 _local = threading.local()
-_PIPE = 65536  # Linux pipe capacity: larger pickles stall the executor feeder
+
+
+def _check_batching(spec):
+    if spec.coalesce and (
+        not isinstance(spec.coalesce, (bool, Coalesce))
+        or spec.affinity is not None
+        or spec.timeout is not None
+    ):
+        raise ValueError("coalesce takes a Coalesce without affinity or timeout")
+    if spec.plan_cache is not None and index(spec.plan_cache) < 1:
+        raise ValueError("expected a positive plan cache")
 
 
 @dataclass(frozen=True)
@@ -80,12 +93,18 @@ class Stage:
     backend: str = "array"
     dsp: bool = False
     signal_output: object = None
+    coalesce: object = None
+    plan_cache: int | None = None
 
     def payload(self, result):
         """Validate signal arrays while accounting all outputs, including metadata."""
         single = (self.strict or self.dsp) and self.precision == "single"
         if single and self.signal_output is not None:
-            footprint(self.signal_output(result), single=True)
+            select = self.signal_output
+            footprint(
+                [select(r) for r in result] if self.coalesce else select(result),
+                single=True,
+            )
             single = False
         return footprint(result, single=single)
 
@@ -113,6 +132,7 @@ class Stage:
             raise ValueError(
                 "timeout requires an independent CPU process without leases"
             )
+        _check_batching(self)
         if self.on_timeout is not None and self.timeout is None:
             raise ValueError("on_timeout requires timeout")
         if self.precision not in ("single", "double"):
@@ -136,6 +156,23 @@ def stage(fn=None, **policy):
     return register if fn is None else register(fn)
 
 
+def _spec(fn):
+    return fn if isinstance(fn, Stage) else getattr(fn, "gateburner", None) or Stage(fn)
+
+
+def _default_window(stages, width):
+    """Let coalescing stages fill one batch while others are in flight."""
+    policies = [(s, s.coalesce) for s in map(_spec, stages) if s.coalesce]
+    return 2 * width + max(
+        (
+            c.max_items * ((s.concurrency or 2) + 1)
+            for s, c in policies
+            if c.max_items is not None and c.requests is None
+        ),
+        default=0,
+    )
+
+
 def _validate(spec):
     if spec.strict or spec.dsp:
         for fn in (spec.fn, *spec.resources):
@@ -150,20 +187,38 @@ def _validate(spec):
 
 def _context(spec, device):
     cls = TensorContext if spec.backend == "torch" else Context
-    return cls(device, spec.precision, dsp=spec.dsp)
+    return cls(device, spec.precision, dsp=spec.dsp, plan_cache=spec.plan_cache)
 
 
-def _invoke(spec, value, snapshot, next_device, _label):
+def _invoke(spec, value, outlet, next_device, _label):
     _worker.in_stage = True
     try:
         with dsp_scope(spec.device) if spec.dsp else nullcontext():
-            return _compute(spec, value, snapshot, next_device)
+            return _compute(spec, value, outlet, next_device)
     finally:
         _worker.context = None
         _worker.in_stage = False
 
 
-def _compute(spec, value, snapshot, next_device):
+def _call(spec, value, ctx):
+    if not spec.coalesce:
+        return spec.fn(value, ctx) if spec.context else spec.fn(value)
+    try:
+        result = list(spec.fn(value, ctx) if spec.context else spec.fn(value))
+    except Exception as error:
+        if out_of_memory(error):
+            traceback.clear_frames(error.__traceback__)
+            ctx.reclaim()
+        raise
+    if len(result) != len(value):
+        raise ValueError(f"{len(result)} results for {len(value)} requests")
+    return result
+
+
+def _compute(spec, value, outlet, next_device):
+    """Run one call. The outlet is true to snapshot the result in shared memory for a
+    process, or the path of an arena that a process worker fills.
+    """
     before = None
     if not hasattr(_worker, "tid"):
         lifetime_peak()
@@ -171,24 +226,38 @@ def _compute(spec, value, snapshot, next_device):
         before = high_water()
     if isinstance(value, Shared):
         value = value.load()
-    key = (spec.device, spec.precision, spec.backend, spec.dsp)
+    private = (
+        spec.coalesce
+        and spec.device == "cuda"
+        and next_device != "cuda"
+        and not footprint(value).gpu
+    )
+    key = (
+        spec.device,
+        spec.precision,
+        spec.backend,
+        spec.dsp,
+        spec.plan_cache,
+        private,
+    )
     if not hasattr(_local, "contexts"):
         _local.contexts = {}
     if key not in _local.contexts:
         _local.contexts[key] = _context(spec, spec.device)
     ctx = _local.contexts[key]
     _worker.context = ctx
+    ctx.shared_output = spec.coalesce and outlet is True
     monitor = (
         ctx.measure(spec.strict, spec.max_allocated)
         if spec.strict or spec.max_allocated is not None
         else nullcontext({})
     )
     try:
-        with monitor as activity:
+        with ctx.overlap() if private else nullcontext(), monitor as activity:
             with audit(spec.device, spec.precision, strict=spec.strict, dsp=spec.dsp):
                 for factory in spec.resources:
                     factory(ctx)
-                result = spec.fn(value, ctx) if spec.context else spec.fn(value)
+                result = _call(spec, value, ctx)
             payload = spec.payload(result)
             if (
                 spec.strict
@@ -206,7 +275,12 @@ def _compute(spec, value, snapshot, next_device):
     metrics = observation(
         before, payload, _local.contexts.values(), activity.get("peak_bytes", 0)
     )
-    return (pack(result) if snapshot else result), metrics
+    if isinstance(outlet, str):
+        if arrays(result) > PIPE:
+            result = pack(result, path=outlet)
+    elif outlet and not spec.coalesce:
+        result = pack(result)
+    return result, metrics
 
 
 @dataclass
@@ -224,6 +298,9 @@ class Item:
     weight: float = 1
     size: Cost = Cost()
     sent: float = 0.0
+    arena: Arena | None = None
+    parts: list | None = None
+    missing: int = 0
 
     @property
     def following(self):
@@ -255,11 +332,12 @@ class Pipeline:
         self.ready = {}
         self.started = time.monotonic()
         self.next_sample = 0
+        self.meter = None
         self.stats = []
         self.stages = []
         self.queues = []
         for fn in stages:
-            spec = fn if isinstance(fn, Stage) else getattr(fn, "gateburner", Stage(fn))
+            spec = _spec(fn)
             _validate(spec)
             if spec.device != "cpu":
                 device = (
@@ -284,6 +362,8 @@ class Pipeline:
             else:
                 self.routes.add(len(self.stages), False)
                 self.add_stage(spec, workers)
+        self.merger = Merger(self)
+        self.inflow = self.exhausted = False
         controller.cuda_width = min(
             workers,
             max((s["limit"] for s in self.stats if s["pool"] == "cuda"), default=0),
@@ -308,7 +388,14 @@ class Pipeline:
             or any(getattr(f, "managed", False) for f in s.resources)
         }
         self.stages = [
-            replace(spec, workspace=None, affinity=None, on_timeout=None, on_error=None)
+            replace(
+                spec,
+                workspace=None,
+                affinity=None,
+                on_timeout=None,
+                on_error=None,
+                coalesce=spec.coalesce is not None,
+            )
             for spec in self.stages
         ]
 
@@ -324,8 +411,12 @@ class Pipeline:
             kind = "process"
         if spec.shared and kind != "process":
             raise ValueError("shared input requires a process")
+        if spec.plan_cache and any(
+            s.plan_cache not in (None, spec.plan_cache) for s in self.stages
+        ):
+            raise ValueError("stages must agree on plan_cache")
         self.stages.append(spec)
-        self.queues.append(StageQueue())
+        self.queues.append(Gather(spec.coalesce) if spec.coalesce else StageQueue())
         self.stats.append(
             dict(
                 name=getattr(spec.fn, "__name__", type(spec.fn).__name__),
@@ -340,7 +431,8 @@ class Pipeline:
                 peak_gpu=0,
                 timeouts=0,
                 errors=0,
-                limit=spec.concurrency or (1 if kind == "cuda" else workers),
+                limit=spec.concurrency
+                or (1 + bool(spec.coalesce) if kind == "cuda" else workers),
             )
         )
 
@@ -456,17 +548,27 @@ class Pipeline:
         """Reserve real pool slots before removing work from the shared queue."""
         ahead = self.ahead(kind)
         cuda = kind == "cuda"
-        active = sum(r["active"] for r in self.stats if (r["pool"] == "cuda") == cuda)
-        if active >= max(1, self.controller.limit(cuda)) + ahead:
-            return False
-        rows = [r for r in self.stats if r["pool"] == kind]
-        limit = max(r["limit"] for r in rows)
-        return sum(r["active"] for r in rows) < limit + ahead
+        total = active = limit = 0
+        for row in self.stats:
+            if row["pool"] == kind:
+                active += row["active"]
+                limit = max(limit, row["limit"])
+            if (row["pool"] == "cuda") == cuda:
+                total += row["active"]
+        return (
+            total < max(1, self.controller.limit(cuda)) + ahead
+            and active < limit + ahead
+        )
 
     def dispatch(self):
         """Prioritize downstream work and cap combined CPU concurrency."""
         for i in reversed(range(len(self.stages))):
             row, spec, q = self.stats[i], self.stages[i], self.queues[i]
+            if isinstance(q, Gather):
+                self.merger.merge(
+                    i, "end" if self.exhausted and not q.upstream else None
+                )
+                continue
             while q and row["active"] < row["limit"] + self.ahead(row["pool"]):
                 if not self.available(row["pool"]):
                     break
@@ -479,12 +581,6 @@ class Pipeline:
                         break
                 else:
                     item = q.popleft()
-                snapshot = (
-                    row["pool"] != "process"
-                    and row["pool"] != "isolated"
-                    and item.following is not None
-                    and self.stages[item.following].shared
-                )
                 if (
                     item.step == 0
                     and spec.strict
@@ -492,58 +588,113 @@ class Pipeline:
                     and footprint(item.value).gpu
                 ):
                     raise PolicyTypeError("device input passed to CPU stage")
-                if not isinstance(item.value, Shared) and (
-                    spec.shared
-                    or spec.shared is None
-                    and row["pool"] == "process"
-                    and arrays(item.value) > _PIPE
-                ):
-                    item.value = pack(item.value, snapshot=bool(spec.shared))
-                item.sent = time.monotonic()
-                future = pool.submit(
-                    timed,
-                    _invoke,
-                    spec,
-                    item.value,
-                    snapshot,
-                    (
-                        self.stages[item.following].device
-                        if item.following is not None
-                        else None
-                    ),
-                    f"{row['name']} {item.label}",
-                    **({"key": item.keys[i]} if isinstance(pool, Lanes) else {}),
-                    **({"timeout": spec.timeout} if spec.timeout else {}),
-                )
-                if not isinstance(item.value, Shared) and not any(self.handlers[i]):
-                    item.value = None
-                self.running[future] = (i, item)
-                row["active"] += 1
+                self.submit(i, item, pool, item.keys[i])
+        for i in reversed(self.merger.stages):
+            if self.running or self.inflow:
+                break
+            self.merger.merge(i, "idle")
 
-    def recover(self, i, item, error):
+    def outlet(self, i, following):
+        """How stage i hands arrays to the next stage without pickling them.
+
+        True asks a thread to use shared memory. An arena receives process output.
+        """
+        if following is None:
+            return False
+        kind, target = self.stats[i]["pool"], self.stats[following]["pool"]
+        spec = self.stages[following]
+        if kind == "process":
+            reads = (
+                spec.coalesce
+                or target == "cuda"
+                or target == "process"
+                and spec.shared is not False
+            )
+            return Arena() if reads and Arena.spare() else False
+        if kind == "isolated":
+            return False
+        if self.stages[i].coalesce:
+            return target == "process" and spec.shared is not False
+        return bool(spec.shared)
+
+    def submit(self, i, work, pool, key=None):
+        """Send an item or batch to a worker, detaching arrays for a process."""
+        row, spec = self.stats[i], self.stages[i]
+        if not isinstance(work.value, Shared) and (
+            spec.shared
+            or spec.shared is None
+            and row["pool"] == "process"
+            and arrays(work.value) > PIPE
+        ):
+            work.value = pack(work.value, snapshot=bool(spec.shared))
+        following = work.following
+        outlet = self.outlet(i, following)
+        work.sent = time.monotonic()
+        future = pool.submit(
+            timed,
+            _invoke,
+            spec,
+            work.value,
+            outlet.path if isinstance(outlet, Arena) else outlet,
+            self.stages[following].device if following is not None else None,
+            f"{row['name']} {work.label}",
+            **({"key": key} if isinstance(pool, Lanes) else {}),
+            **({"timeout": spec.timeout} if spec.timeout else {}),
+        )
+        if isinstance(outlet, Arena):
+            work.arena = outlet
+            future.add_done_callback(partial(hold, outlet))
+        if not isinstance(work.value, Shared) and (
+            isinstance(work, Batch) or not any(self.handlers[i])
+        ):
+            work.value = None
+        self.running[future] = (i, work)
+        row["active"] += 1
+
+    def settle(self, i, item):
+        """Advance an item past stage i, passing through stages it has no work for."""
+        self.stats[i]["completed"] += 1
+        if item.following is None:
+            self.ready[item.index] = item
+            self.meter.update(item.weight)
+            return
+        item.step += 1
+        self.arrive(item)
+
+    def arrive(self, item):
+        """Queue an item for its current stage."""
+        i = item.path[item.step]
+        if not isinstance(self.queues[i], Gather):
+            self.queues[i].append(item, key=item.keys[i] if item.step else None)
+        elif not self.queues[i].add(item):
+            self.settle(i, item)
+
+    def recover(self, i, value, error):
         """Replace a failed result, never a policy violation or a lost worker."""
         on_timeout, on_error = self.handlers[i]
-        value = item.value.load() if isinstance(item.value, Shared) else item.value
+        if isinstance(value, Shared):
+            value = value.load()
         if isinstance(error, TimeoutError) and on_timeout is not None:
             self.stats[i]["timeouts"] += 1
-            item.value = on_timeout(value)
+            result = on_timeout(value)
         elif on_error is None or isinstance(
             error, (PolicyViolation, BrokenExecutor, CancelledError)
         ):
             raise error
         else:
             self.stats[i]["errors"] += 1
-            item.value = on_error(value, error)
-        return self.stages[i].payload(item.value)
+            result = on_error(value, error)
+        checked = [result] if self.stages[i].coalesce else result
+        return result, self.stages[i].payload(checked)
 
-    def finish(self, reading, meter):
+    def finish(self, reading):
         """Advance completed futures without waiting for input order."""
         futures = list(self.running)
         if reading is not None:
             futures.append(reading)
         if self.controller.signal is not None:
             futures.append(self.controller.signal)
-        delay = self.controller.delay(self.interval)
+        delay = self.merger.alarm(self.controller.delay(self.interval))
         if not futures:
             threading.Event().wait(delay)
             return
@@ -553,25 +704,24 @@ class Pipeline:
         for future in [f for f in self.running if f in done]:
             i, item = self.running.pop(future)
             self.stats[i]["active"] -= 1
+            if isinstance(item, Batch):
+                self.merger.unpack(i, item, future)
+                continue
             try:
                 result, (worker, held, peak) = self.queues[i].result(future, item.sent)
             except Exception as error:  # pylint: disable=broad-exception-caught
-                peak = self.recover(i, item, error)
+                item.value, peak = self.recover(i, item.value, error)
             else:
+                if isinstance(result, Shared) and item.arena is not None:
+                    result = result.adopt(item.arena)
                 item.value = result
                 self.memory.observe(
                     self.stats[i]["pool"], worker, held, peak, item.size
                 )
             self.stats[i]["peak_host"] = max(self.stats[i]["peak_host"], peak.host)
             self.stats[i]["peak_gpu"] = max(self.stats[i]["peak_gpu"], peak.gpu)
-            self.stats[i]["completed"] += 1
-            if item.following is not None:
-                item.step += 1
-                target = item.path[item.step]
-                self.queues[target].append(item, key=item.keys[target])
-            else:
-                self.ready[item.index] = item
-                meter.update(item.weight)
+            item.arena = None
+            self.settle(i, item)
 
     def enqueue(self, source, pending, meter, count):
         """Assign an input once memory is available."""
@@ -599,7 +749,10 @@ class Pipeline:
         for i in pending.path[1:]:
             if pending.keys[i] is not None:
                 self.queues[i].expect(pending.index, pending.keys[i])
-        self.queues[pending.path[0]].append(pending)
+        for i in pending.path:
+            if isinstance(self.queues[i], Gather):
+                self.queues[i].upstream += 1
+        self.arrive(pending)
         return True
 
     def reader(self, streaming):
@@ -613,9 +766,9 @@ class Pipeline:
 
     def execute(self, source, ordered, meter, reader):
         """Count ordered results against admission until the caller consumes them."""
+        self.meter = meter
         reading = None
         pending = None
-        exhausted = False
         count = 0
         delivered = 0
         while True:
@@ -635,7 +788,7 @@ class Pipeline:
                 self.controller.refresh(self.memory, self.requires_cuda)
             while (
                 count < self.controller.slots
-                and not exhausted
+                and not self.exhausted
                 and not self.controller.paused
             ):
                 if pending is None:
@@ -652,7 +805,7 @@ class Pipeline:
                     pending = source.prepare(value)
                     del value
                     if pending is None:
-                        exhausted = True
+                        self.exhausted = True
                         break
                 self.controller.refresh(self.memory, self.requires_cuda)
                 if self.controller.paused or count >= self.controller.slots:
@@ -661,11 +814,16 @@ class Pipeline:
                     break
                 count += 1
                 pending = None
-            if not count and exhausted:
+            if not count and self.exhausted:
                 return
+            self.inflow = (
+                reading is not None
+                and count < self.controller.slots
+                and not self.controller.paused
+            )
             self.dispatch()
             self.publish()
-            self.finish(None if self.controller.paused else reading, meter)
+            self.finish(None if self.controller.paused else reading)
 
 
 def checked_weight(value):
@@ -767,7 +925,7 @@ def run(  # pylint: disable=too-many-locals
         if profile_dir is None:
             profile_dir = session.directory / f"run-{uuid.uuid4().hex}"
     width = capacity() if workers is None else workers
-    window = 2 * width if window is None else window
+    window = _default_window(stages, width) if window is None else window
     if not stages or min(width, window, interval) <= 0 or not math.isfinite(interval):
         raise ValueError("positive limits and at least one stage required")
     directory = Path(profile_dir or Path(".gateburner") / uuid.uuid4().hex).absolute()

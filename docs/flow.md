@@ -7,7 +7,8 @@
 `group` ends a batch. A single overweight item raises before submission.
 Choose an additional item cap when one input can be much smaller than the
 others. For padded tensors, group by padded shape and charge the padded
-size. Declare the corresponding stage workspace independently.
+size. Declare the corresponding stage workspace independently. To merge the
+outputs of a preceding stage, use a [coalescing stage](coalescing.md).
 
 ```python
 packed = gb.batches(records, limit=byte_limit, weight=lambda r: r.nbytes,

@@ -10,6 +10,15 @@ from pathlib import Path
 
 from . import checks
 
+_ADVICE = {
+    "full": "one oversized request or max_items ends batches early",
+    "wait": "upstream is slower than max_wait, or key splits the work too finely",
+    "idle": "window or admission stops upstream, so raise window",
+    "end": "the input is short for this limit",
+    "memory": "device memory is below limit, so lower limit or free memory",
+    "retry": "batches fail, so lower limit",
+}
+
 
 def dump(directory, row):
     """Signal only a live worker still holding the registered stack file."""
@@ -110,6 +119,49 @@ def bottlenecks(stages):
         )
 
 
+def batching(row, explain):
+    """Show how full a coalescing stage's batches are and what released them."""
+    print(
+        "  batches",
+        row["batches"],
+        f"mean fill {100*row['mean_fill']:.1f}%",
+        f"requests {row['mean_requests']:.1f}/batch",
+        "flushes",
+        " ".join(f"{k}={n}" for k, n in sorted(row["flushes"].items())) or "-",
+        f"wait mean {1000*row['mean_wait_s']:.2f}ms max {1000*row['max_wait_s']:.2f}ms",
+        "splits",
+        row["splits"],
+    )
+    if not explain or not row["batches"] or row["mean_fill"] >= 0.5:
+        return
+    reason = max(row["flushes"], key=row["flushes"].get)
+    print("  Poorly filled, mostly by", f"{reason}:", _ADVICE.get(reason, "-"))
+
+
+def progress(row, explain):
+    """One stage's counters and, when it coalesces, its batches."""
+    print(
+        row["name"],
+        row["pool"],
+        "active",
+        row["active"],
+        "queued",
+        row["queued"],
+        "complete",
+        row["completed"],
+        f"{row['rate']:.2f}/s",
+        f"mean service {1000*row.get('mean_service_s',0):.2f}ms",
+        f"mean wait {1000*row.get('queue_wait_s',0):.2f}ms",
+        f"busy {row.get('busy_pct',0):.1f}%",
+        "errors",
+        row.get("errors", 0),
+        "timeouts",
+        row.get("timeouts", 0),
+    )
+    if "coalesce" in row:
+        batching(row["coalesce"], explain)
+
+
 def inspect_job(args, parser):
     """Read the scheduler snapshot and its independent live pool samples."""
     job = json.loads((args.directory / "job.json").read_text(encoding="utf8"))
@@ -156,24 +208,7 @@ def inspect_job(args, parser):
     if args.command == "explain":
         bottlenecks(job["stages"])
     for row in job["stages"]:
-        print(
-            row["name"],
-            row["pool"],
-            "active",
-            row["active"],
-            "queued",
-            row["queued"],
-            "complete",
-            row["completed"],
-            f"{row['rate']:.2f}/s",
-            f"mean service {1000*row.get('mean_service_s',0):.2f}ms",
-            f"mean wait {1000*row.get('queue_wait_s',0):.2f}ms",
-            f"busy {row.get('busy_pct',0):.1f}%",
-            "errors",
-            row.get("errors", 0),
-            "timeouts",
-            row.get("timeouts", 0),
-        )
+        progress(row, args.command == "explain")
     for kind, state in pools.items():
         print(kind)
         show(state, args.command)

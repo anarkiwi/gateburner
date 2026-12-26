@@ -303,7 +303,7 @@ def test_cancel_prefetched(tmp_path, monkeypatch):
     """Closing the iterator drops submissions that have not started."""
     seen = []
     release = Event()
-    running = Event()
+    running = {1: Event(), 2: Event()}
     submitted = []
     submit = pipeline.ThreadPoolExecutor.submit
 
@@ -317,13 +317,13 @@ def test_cancel_prefetched(tmp_path, monkeypatch):
     def work(index):
         seen.append(index)
         if index:
-            if index == 2:
-                running.set()
+            running[index].set()
             assert release.wait(5)
         return index
 
     results = gb.run(range(9), work, workers=2, profile_dir=tmp_path)
-    assert next(results) == 0 and running.wait(5)
+    assert next(results) == 0
+    assert all(started.wait(5) for started in running.values())
     closer = Thread(target=results.close)
     closer.start()
     while not any(f.cancelled() for f in submitted):

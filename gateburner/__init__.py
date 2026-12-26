@@ -339,6 +339,8 @@ def __getattr__(name):
         ("control", ("Control", "Inbox")),
         ("flow", ("map", "batches", "follow", "scatter", "reduce_run", "Checkpoint")),
         ("pipeline", ("Stage", "stage", "run")),
+        ("coalesce", ("Coalesce",)),
+        ("padding", ("Sizes",)),
         ("session", ("Session",)),
         ("errors", ("PolicyViolation",)),
         ("dsp", ("DSP",)),

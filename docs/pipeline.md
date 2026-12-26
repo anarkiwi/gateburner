@@ -135,7 +135,7 @@ worker-local context as the second positional argument if named `ctx`. For a
 Stage object request it with `context=True`. Process setup uses `initializer`
 and `initargs` once per worker, shared across process stages. CPU threads and
 processes share a concurrency budget. CUDA uses a separate thread pool with
-one slot per stage by default. All CUDA stages use the current visible device.
+one slot per stage by default, or two when it [merges small requests](coalescing.md). All CUDA stages use the current visible device.
 The framework limits loaded native thread pools during iteration. Set BLAS and
 OpenMP thread variables before launching Python for libraries loaded later.
 Avoid overlapping independent runs in the same process and nested pools.
@@ -147,7 +147,8 @@ memory automatically, inside nested lists, tuples and dictionaries. Set
 private mapping. The preceding thread snapshots buffers before returning, so a
 serial detector may reuse them immediately. This copies each contiguous plane
 once into shared storage. The coordinator must be accessible via /proc from its
-children. Process outputs travel through normal futures. Return compact results
+children. Arrays larger than a pipe pass from a process stage to a process or CUDA
+stage the same way. Other process outputs travel through normal futures. Return compact results
 and transfer device outputs explicitly before CPU stages. Ordinary stages must
 return stable objects. Never return borrowed scratch to an asynchronous consumer.
 
@@ -204,7 +205,8 @@ exceeds the per-item budget, Gateburner bisects its core on an aligned
 boundary and retains both read halos. Each child yields its own result.
 A final short source tail can be smaller than minimum. With no legal split
 an oversized item raises MemoryError before dispatch. The framework never
-retries a failed kernel with possible side effects.
+retries a failed kernel with possible side effects. Only a coalescing stage
+divides and retries a failed batch.
 
 The scheduler budgets declared replicas alongside the first path and limits
 pool widths to fit. It tracks held resources and scratch, samples host and
