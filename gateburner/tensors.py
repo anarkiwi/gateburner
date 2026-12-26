@@ -7,6 +7,7 @@ from contextvars import ContextVar
 
 from .backend import ArrayFFT, Context
 from .errors import PolicyRuntimeError, PolicyTypeError
+from .plans import Plans
 
 downloading = ContextVar("downloading", default=False)
 
@@ -39,9 +40,26 @@ def tensor_device(device):
 class TensorContext(Context):
     """Use the same worker and transfer contract with tensor-native stages."""
 
-    def __init__(self, device="auto", precision="single", *, dsp=False):
-        super().__init__("cpu", precision, dsp=dsp)
+    def __init__(
+        self, device="auto", precision="single", *, dsp=False, plan_cache=None
+    ):
+        super().__init__("cpu", precision, dsp=dsp, plan_cache=plan_cache)
         self.device = tensor_device(device)
+        self.plans = Plans(self.xp, plan_cache) if self.device == "cuda" else None
+
+    def _plan_bytes(self):
+        """Device bytes outside Torch's allocator taken by plans made here."""
+        return self.plans.nbytes if self.plans else 0
+
+    def reclaim(self):
+        """Release cached plans and idle allocator blocks after an exhausted call."""
+        if self.plans:
+            self.plans.clear()
+            self.xp.cuda.empty_cache()
+
+    def overlap(self):
+        """Run on a stream of this context, so workers' transfers and kernels overlap."""
+        return self.xp.cuda.stream(self._private if self.plans else None)
 
     @cached_property
     def xp(self):
@@ -110,6 +128,21 @@ class TensorContext(Context):
                 self.activity["synchronizations"] += 1
         return result
 
+    def _staging(self, shape, dtype):
+        staged = self.xp.empty(shape, dtype=dtype, pin_memory=self.device == "cuda")
+        return staged, staged.numpy()
+
+    def _upload(self, staged, _plane):
+        return staged.to(self.device, non_blocking=True)
+
+    def _download(self, array):
+        staged, plane = self._staging(array.shape, array.dtype)
+        staged.copy_(array.detach())
+        return plane
+
+    def _host_dtype(self, dtype):
+        return dtype
+
     def _frames(self, samples, length, hop):
         if not self.xp.is_tensor(samples) or samples.device.type != self.device:
             raise PolicyTypeError(f"expected a resident {self.device} tensor")
@@ -140,6 +173,17 @@ class TensorFFT(ArrayFFT):
 
     def __init__(self, ctx):
         super().__init__(ctx, ctx.xp.fft)
+
+    def transform(self, name, samples, n=None, axis=None, norm=None, **options):
+        """Meter the device memory of new FFT plans."""
+
+        def call():
+            return ArrayFFT.transform(self, name, samples, n, axis, norm, **options)
+
+        if self.context.plans is None or not self.context.xp.is_tensor(samples):
+            return call()
+        key = name, samples.shape, samples.dtype, str((n, axis))
+        return self.context.plans.track(key, call)
 
     def power(self, samples, axis=-1):
         """Unnormalized power with one-sided real spectra."""

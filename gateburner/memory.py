@@ -47,17 +47,28 @@ class Cost:
         return dict(host=self.host, gpu=self.gpu)
 
 
-def _leaves(value, seen):
-    if type(value) in (int, float, str, bool, complex, type(None)):
-        return
-    if id(value) in seen:
-        return
-    seen.add(id(value))
-    if isinstance(value, (dict, list, tuple)):
-        for child in value.values() if isinstance(value, dict) else value:
-            yield from _leaves(child, seen)
-    else:
-        yield value
+_ATOMS = frozenset((int, float, str, bool, complex, type(None)))
+
+
+def _leaves(value):
+    """Distinct objects inside nested containers, in order."""
+    seen = set()
+    result = []
+    pending = [iter((value,))]
+    while pending:
+        for child in pending[-1]:
+            if type(child) in _ATOMS or id(child) in seen:
+                continue
+            seen.add(id(child))
+            if isinstance(child, (dict, list, tuple)):
+                pending.append(
+                    iter(child.values() if isinstance(child, dict) else child)
+                )
+                break
+            result.append(child)
+        else:
+            pending.pop()
+    return result
 
 
 def _location(value, target, seen):
@@ -78,7 +89,7 @@ def _location(value, target, seen):
 def footprint(value, *, single=False):
     """Count distinct array objects without copies and optionally validate output precision."""
     host = gpu = 0
-    for leaf in _leaves(value, set()):
+    for leaf in _leaves(value):
         if isinstance(leaf, (bytes, bytearray)):
             host += len(leaf)
             continue
@@ -158,7 +169,7 @@ def arrays(value):
     numpy = sys.modules.get("numpy")
     if numpy is None:
         return 0
-    return sum(x.nbytes for x in _leaves(value, set()) if isinstance(x, numpy.ndarray))
+    return sum(x.nbytes for x in _leaves(value) if isinstance(x, numpy.ndarray))
 
 
 def reset_high_water():
@@ -194,13 +205,16 @@ class Admission:
         self.held = held
         self.recent = deque(maxlen=window)
         self.used = Cost()
+        self.leased = Cost()
+        self.occupied = {}
+        self.ceiling = budget
+        self.cached = Cost()
         self.free = self.headroom()
         self.estimators = ()
         self.budget = budget or self.free
         self.unavailable = Cost()
         self.refresh_at = time.monotonic() + interval
         self.workers = {}
-        self.cached = Cost()
         self.per_slot = {}
         self.slots = {}
         self.declared = Cost()
@@ -208,29 +222,44 @@ class Admission:
         self.blocked = ""
         self.splits = 0
 
+    def _allocator(self):
+        """Driver free bytes with the allocator's live and reserved blocks."""
+        cuda = self.device.xp.cuda
+        if self.device.xp is sys.modules.get("torch"):
+            return (
+                cuda.mem_get_info()[0],
+                cuda.memory_allocated(),
+                cuda.memory_reserved(),
+            )
+        pool = self.device.xp.get_default_memory_pool()
+        return cuda.runtime.memGetInfo()[0], pool.used_bytes(), pool.total_bytes()
+
+    def _trim(self):
+        """Return idle allocator blocks when they alone push the run over its budget."""
+        _, live, reserved = self._allocator()
+        if reserved > live and reserved + self.cached.gpu > self.ceiling.gpu:
+            if self.device.xp is sys.modules.get("torch"):
+                self.device.xp.cuda.empty_cache()
+            else:
+                self.device.xp.get_default_memory_pool().free_all_blocks()
+
     def headroom(self):
         """Free bytes, reusable device pool blocks and reservations already in use.
 
         Admission subtracts whole reservations from this figure, so bytes that running
         items already occupy are added back up to the reserved total.
         """
-        gpu = 0
+        gpu = live = 0
         if self.device is not None:
-            xp = self.device.xp
-            gpu = (
-                xp.cuda.mem_get_info()[0]
-                + xp.cuda.memory_reserved()
-                - xp.cuda.memory_allocated()
-                if xp is sys.modules.get("torch")
-                else (
-                    xp.cuda.runtime.memGetInfo()[0]
-                    + xp.get_default_memory_pool().free_bytes()
-                )
-            )
+            if self.ceiling is not None:
+                self._trim()
+            free, live, reserved = self._allocator()
+            gpu = free + reserved - live
+            self.occupied = dict(allocated=live, reserved=reserved)
         held = self.held()
         return Cost(
             host_available() + min(held.host, self.used.host),
-            gpu + min(held.gpu, self.used.gpu),
+            gpu + min(max(held.gpu, min(live, self.leased.gpu)), self.used.gpu),
         )
 
     @property
@@ -239,8 +268,13 @@ class Admission:
         return self.declared + self.cached
 
     def reserve(self, stages, stats, width):
-        """Account for every declared model once per compatible worker."""
-        self.estimators = tuple((s.device, s.workspace) for s in stages)
+        """Account for every declared model once per compatible worker.
+
+        A coalescing stage reserves per batch, so items carry none of its cost.
+        """
+        self.estimators = tuple(
+            ("batch", None) if s.coalesce else (s.device, s.workspace) for s in stages
+        )
         pools = {}
         for spec, row in zip(stages, stats):
             kind = row["pool"]
@@ -272,19 +306,21 @@ class Admission:
 
     def expected(self, size):
         """Raise an estimate to recent peaks, scaled down from larger inputs."""
-        result = size
+        host, gpu = size.host, size.gpu
         for seen, peak in self.recent:
-            result = result.peak(
-                Cost(
-                    _scaled(peak.host, size.host, seen.host),
-                    _scaled(peak.gpu, size.gpu, seen.gpu),
-                )
-            )
-        return result
+            if peak.host > host:
+                host = max(host, _scaled(peak.host, size.host, seen.host))
+            if peak.gpu > gpu:
+                gpu = max(gpu, _scaled(peak.gpu, size.gpu, seen.gpu))
+        return Cost(host, gpu)
 
     def observe(self, kind, worker, held, peak, size):  # pylint: disable=R0913
-        """Record a peak and cached arrays above the reservation for one replica."""
-        self.recent.append((size, peak))
+        """Record a peak and cached arrays above the reservation for one replica.
+
+        A batch has no size, as its peak says nothing about a single item.
+        """
+        if size is not None:
+            self.recent.append((size, peak))
         previous = self.workers.get(worker, Cost())
         self.workers[worker] = held.available(self.per_slot[kind])
         self.cached = self.cached.available(previous) + self.workers[worker]
@@ -299,6 +335,8 @@ class Admission:
             free=self.free.fields(),
             blocked=self.blocked,
             observed_peak=self.measured.fields(),
+            batches=self.leased.fields(),
+            device=self.occupied,
             splits=self.splits,
         )
 
@@ -329,6 +367,26 @@ class Admission:
                 size = Cost(gpu=size) if device == "cuda" else Cost(size)
             extra = extra.peak(size)
         return base + extra
+
+    def lease(self, cost, label, alone=False):
+        """Reserve one batch. With nothing else running only the hard limit applies."""
+        if alone:
+            self.refresh_at = 0.0
+        limit = self.capacity()
+        if not (cost if alone else self.used + cost).fits(limit):
+            self.blocked = f"{label} needs {cost.fields()}, limit {limit.fields()}"
+            if alone:
+                raise MemoryError(self.blocked)
+            return False
+        self.blocked = ""
+        self.used += cost
+        self.leased += cost
+        return True
+
+    def release(self, cost):
+        """Return a batch reservation."""
+        self.used = self.used.available(cost)
+        self.leased = self.leased.available(cost)
 
     def admit(self, item, active, automatic):
         """Use observed peaks as a concurrency brake, never as a hard size proof."""

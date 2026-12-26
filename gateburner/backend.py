@@ -1,13 +1,15 @@
 """Worker-local array namespaces and reusable DSP storage."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import copy
 from functools import cached_property
 from importlib import import_module
+from math import prod
 from operator import index
 
 from .instrument import measure
+from .staging import batch_shape, detach, fill, trim
 from .errors import PolicyRuntimeError, PolicyTypeError
 
 active_dsp = ContextVar("active_dsp", default=None)
@@ -139,7 +141,9 @@ class Windows:
 class Context:
     """Device and precision policy for a single worker."""
 
-    def __init__(self, device="auto", precision="single", *, dsp=False):
+    def __init__(
+        self, device="auto", precision="single", *, dsp=False, plan_cache=None
+    ):
         if (dsp or active_dsp.get()) and precision != "single":
             raise ValueError("DSP requires single precision")
         self.dsp = dsp
@@ -147,6 +151,10 @@ class Context:
             raise ValueError("expected single or double")
         self.precision = precision
         self.device = resolve_device(device)
+        if plan_cache is not None and index(plan_cache) < 1:
+            raise ValueError("expected a positive plan cache")
+        self.plan_cache = plan_cache
+        self.shared_output = False
         self._buffers = {}
         self.uploaded = 0
         self.downloaded = 0
@@ -159,8 +167,33 @@ class Context:
         return measure(self, strict, max_allocated)
 
     def retained(self):
-        """Count borrowed workspace bytes held by the worker."""
-        return sum(buffer.nbytes for buffer in self._buffers.values())
+        """Count borrowed workspace and FFT plan bytes held by the worker."""
+        return self._plan_bytes() + sum(b.nbytes for b in self._buffers.values())
+
+    def _plans(self):
+        """CuPy keeps one plan cache per thread, so configure it on the worker."""
+        cache = self.xp.fft.config.get_plan_cache()
+        if self.plan_cache is not None and cache.get_size() != self.plan_cache:
+            cache.set_size(self.plan_cache)
+        return cache
+
+    def _plan_bytes(self):
+        """Device bytes held by this worker's cached FFT plans."""
+        return self._plans().get_curr_memsize() if self.device == "cuda" else 0
+
+    def reclaim(self):
+        """Release cached plans and idle allocator blocks after an exhausted call."""
+        if self.device == "cuda":
+            self._plans().clear()
+            self.xp.get_default_memory_pool().free_all_blocks()
+
+    def overlap(self):
+        """Run on a stream of this context, so workers' transfers and kernels overlap."""
+        return self._private if self.device == "cuda" else nullcontext()
+
+    @cached_property
+    def _private(self):
+        return self.xp.cuda.Stream()
 
     def check_signal(self, samples):
         """Require native single precision before launching an FFT."""
@@ -199,6 +232,8 @@ class Context:
     @cached_property
     def fft(self):
         """FFT operations for this worker."""
+        if self.device == "cuda":
+            self._plans()
         return ArrayFFT(self)
 
     @cached_property
@@ -303,6 +338,80 @@ class Context:
             self.activity["synchronizations"] += 1
         self.downloaded += result.nbytes
         return result
+
+    def _staging(self, shape, dtype):
+        """Pooled page-locked storage for CUDA and a NumPy view of it."""
+        numpy = import_module("numpy")
+        if self.device == "cpu":
+            plane = numpy.empty(shape, dtype)
+            return plane, plane
+        count = prod(shape)
+        memory = self.xp.cuda.alloc_pinned_memory(
+            max(1, count * numpy.dtype(dtype).itemsize)
+        )
+        return memory, numpy.frombuffer(memory, dtype, count).reshape(shape)
+
+    def _upload(self, _staged, plane):
+        if self.device == "cpu":
+            return plane
+        result = self.xp.empty(plane.shape, plane.dtype)
+        result.set(plane)
+        self._stream().synchronize()
+        return result
+
+    def _download(self, array):
+        if self.device == "cpu":
+            return array
+        _, plane = self._staging(array.shape, array.dtype)
+        return self.xp.asnumpy(self.xp.ascontiguousarray(array), out=plane)
+
+    def _host_dtype(self, dtype):
+        return self.xp.dtype(dtype)
+
+    def collate(self, arrays, size=None, *, rows=None, dtype=None):
+        """Stack host arrays into one resident batch, zero padded on the last axis.
+
+        ``size`` is a length or a :class:`~gateburner.padding.Sizes`, by default the
+        longest array. On CUDA the batch also gains zero rows up to ``rows``, by
+        default the next of two sizes per octave, so partial batches share FFT plans.
+        """
+        numpy = import_module("numpy")
+        arrays = [numpy.asarray(array) for array in arrays]
+        cuda = self.device == "cuda"
+        shape = batch_shape(arrays, size, rows, not cuda)
+        if dtype is None:
+            dtype = self.real
+            if any(a.dtype.kind == "c" for a in arrays):
+                single = self.precision == "single"
+                dtype = self.xp.complex64 if single else self.xp.complex128
+        self.check_precision(dtype)
+        activity: dict | None = self.activity if cuda else None
+        if activity is not None:
+            if self.strict and activity["downloads"]:
+                raise PolicyRuntimeError("device round trip after host download")
+            activity["uploads"] += 1
+        staged, plane = self._staging(shape, self._host_dtype(dtype))
+        fill(plane, arrays)
+        self.uploaded += plane.nbytes if cuda else 0
+        return self._upload(staged, plane)
+
+    def split(self, batch, lengths):
+        """Download a batch once and return its rows as separate host arrays.
+
+        ``lengths`` trims the last axis of each row. An integer keeps that many rows
+        whole. Rows bound for a process stage are written to shared memory.
+        """
+        if hasattr(lengths, "__len__"):
+            lengths = [index(length) for length in lengths]
+        else:
+            lengths = index(lengths)
+        plane = self._download(trim(batch, lengths))
+        if self.device == "cuda":
+            self.downloaded += plane.nbytes
+            if self.activity is not None:
+                self.activity["downloads"] += 1
+                self.activity["synchronizations"] += 1
+        return detach(plane, lengths, self.shared_output)
 
     def metrics(self):
         """Report transfers through this context and process-wide CuPy pool occupancy."""

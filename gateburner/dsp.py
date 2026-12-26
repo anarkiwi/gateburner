@@ -25,10 +25,10 @@ class DSP:
         """Guard standalone calls with the same dispatch policy as this DSP's stages."""
         return dsp_scope(self.device)
 
-    def context(self, *, tensor=False):
+    def context(self, *, tensor=False, plan_cache=None):
         """Create a worker-local context, optionally retaining CPU tensors."""
         cls = TensorContext if tensor or self.backend == "torch" else Context
-        return cls(self.device, self.precision, dsp=True)
+        return cls(self.device, self.precision, dsp=True, plan_cache=plan_cache)
 
     def stage(self, fn, **options):
         """Bind a callable to this policy, independently of its transfer rules."""

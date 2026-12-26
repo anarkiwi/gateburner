@@ -14,6 +14,7 @@ For timing-sensitive sources, start with [concurrent recording and analysis](#an
 | One large file dominates elapsed time | Partition logical work inside each file, then use `gb.run` | Global offsets, overlap, state and end-of-file rules |
 | A decoder feeds transforms, inference or scoring | Use one stage per change of device, ownership or concurrency | Stable arrays between workers and compact final results |
 | Data-dependent follow-up work or global selection | Use `gb.scatter` for finite expansion and `gb.reduce_run` for a barrier | Priority, termination, deduplication and global ranking |
+| Python decisions around small device transforms | Host process stages around a [coalescing CUDA stage](coalescing.md) | Results per item, padded frequency axes and pure device calls |
 | Stateful live stream, training loop or native runtime | Move offline preparation, replay and evaluation first | Keep the original clock, state transitions and resource owner |
 
 Executor replacement adds telemetry. It leaves submission volume under application control. Replace lists of futures with bounded iteration. Only `gb.run` applies stage policies and admission. By default it yields results only. Supply `result_key=lambda part: part.source` to receive identity/result pairs without sending metadata through a compute stage.
