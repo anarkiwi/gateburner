@@ -1,11 +1,13 @@
 """Streams, staging, plans and exhaustion on a real device."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 
 import numpy as np
 import pytest
 
 import gateburner as gb
+from gateburner import transport
 
 # pylint: disable=protected-access
 
@@ -47,6 +49,52 @@ def test_batches_overlap_on_private_streams(tmp_path, monkeypatch):
     assert len(streams) == 2
     assert torch.cuda.default_stream().stream_id not in streams
     assert len(blocks) >= 50 and len(set(blocks)) <= 12
+
+
+def test_streams_pass_between_threads():
+    """A new thread takes a stream that is free, and one in use is never shared."""
+
+    def current(_=None):
+        with gb.TensorContext("cuda").overlap():
+            return torch.cuda.current_stream().stream_id
+
+    seen = set()
+    for _ in range(4):
+        with ThreadPoolExecutor(1) as pool:
+            seen.add(pool.submit(current).result())
+    assert len(seen) == 1
+    with gb.TensorContext("cuda").overlap():
+        assert torch.cuda.current_stream().stream_id in seen
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(current).result() not in seen
+
+
+def test_rows_land_in_locked_shared_memory(monkeypatch):
+    """Rows for a process skip staging, and trimmed or whole match the device."""
+    ctx = gb.TensorContext("cuda")
+    ctx.shared_output = True
+    runtime = torch.cuda.cudart()
+    plane = torch.rand((4, 3, 1 << 15), device="cuda")
+    flat = plane[:, 0] + 1j * plane[:, 1]
+    monkeypatch.setattr(ctx, "_staging", None)
+    for _ in range(3):
+        for batch, lengths, sizes in (
+            (plane, 3, [1 << 15] * 3),
+            (plane, [1 << 15] * 4, [1 << 15] * 4),
+            (flat, [5, 1 << 15, 900], [5, 1 << 15, 900]),
+        ):
+            rows = ctx.split(batch, lengths)
+            slab = rows[0].base.base.slab
+            assert int(runtime.cudaHostUnregister(slab.address)) == 0
+            slab.unpin = None
+            for row, want, size in zip(rows, batch, sizes, strict=False):
+                np.testing.assert_array_equal(row, want[..., :size].cpu().numpy())
+            del rows, row  # pylint: disable=undefined-loop-variable
+    monkeypatch.undo()
+    rows = ctx.split(plane, [7, 1 << 15])
+    np.testing.assert_array_equal(rows[0], plane[0, :, :7].cpu().numpy())
+    np.testing.assert_array_equal(rows[1], plane[1].cpu().numpy())
+    transport.SLABS.clear()
 
 
 def test_exhausted_device_batch_is_divided(tmp_path):

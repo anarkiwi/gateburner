@@ -55,7 +55,7 @@ from .session import coordinator
 from .runtime import audit
 from .utilization import StageQueue, timed
 from .work import Part
-from .transport import PIPE, Arena, Shared, hold, pack
+from .transport import PIPE, SLABS, Arena, Shared, hold, pack
 
 _local = threading.local()
 
@@ -941,6 +941,7 @@ def run(  # pylint: disable=too-many-locals
         placement,
     )
     job.session = session
+    job.stack.callback(SLABS.clear)
     if isinstance(inputs, Inbox):
         job.inbox = inputs
     elif isinstance(streaming, Inbox):

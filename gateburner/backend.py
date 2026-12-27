@@ -1,6 +1,6 @@
 """Worker-local array namespaces and reusable DSP storage."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from functools import cached_property
@@ -9,10 +9,11 @@ from math import prod
 from operator import index
 
 from .instrument import measure
-from .staging import batch_shape, detach, fill, trim
+from .staging import batch_shape, detach, fill, lease, trim, whole
 from .errors import PolicyRuntimeError, PolicyTypeError
 
 active_dsp = ContextVar("active_dsp", default=None)
+_streams: dict = {}
 
 
 class _UnroutedFFT:
@@ -187,13 +188,32 @@ class Context:
             self._plans().clear()
             self.xp.get_default_memory_pool().free_all_blocks()
 
+    @contextmanager
     def overlap(self):
-        """Run on a stream of this context, so workers' transfers and kernels overlap."""
-        return self._private if self.device == "cuda" else nullcontext()
+        """Run on a stream no other call uses, so transfers and kernels overlap.
 
-    @cached_property
-    def _private(self):
-        return self.xp.cuda.Stream()
+        Allocators keep a cache per stream. Calls hand streams on, so there are as many
+        as calls at once, however many threads a pool starts to make them.
+        """
+        if self.device == "cpu":
+            yield
+            return
+        streams = _streams.setdefault((type(self), self._ordinal()), [])
+        try:
+            stream = streams.pop()
+        except IndexError:
+            stream = self.xp.cuda.Stream()
+        try:
+            with self._on(stream):
+                yield
+        finally:
+            streams.append(stream)
+
+    def _on(self, stream):
+        return stream
+
+    def _ordinal(self):
+        return self.xp.cuda.runtime.getDevice()
 
     def check_signal(self, samples):
         """Require native single precision before launching an FFT."""
@@ -359,11 +379,43 @@ class Context:
         self._stream().synchronize()
         return result
 
-    def _download(self, array):
+    def _download(self, array, plane=None):
         if self.device == "cpu":
             return array
-        _, plane = self._staging(array.shape, array.dtype)
+        if plane is None:
+            _, plane = self._staging(array.shape, array.dtype)
         return self.xp.asnumpy(self.xp.ascontiguousarray(array), out=plane)
+
+    @staticmethod
+    def _numpy_dtype(array):
+        return array.dtype
+
+    @cached_property
+    def _pinning(self):
+        """The driver's calls that lock host pages, where refusal is a nonzero result."""
+        runtime = self.xp.cuda.runtime
+
+        def register(*span):
+            try:
+                return runtime.hostRegister(*span)
+            except runtime.CUDARuntimeError as error:
+                return error.status
+
+        return register, runtime.hostUnregister
+
+    def _shared_rows(self, batch, lengths):
+        """Download rows straight into shared memory, or none where they need staging."""
+        if self.device == "cpu" or not whole(batch, lengths):
+            return None
+        store = lease(batch.nbytes, self.shared_output)
+        if store is None:
+            return None
+        store.slab.pin(self._pinning)
+        plane = store.array(tuple(batch.shape), self._numpy_dtype(batch))
+        self._download(batch, plane)
+        if isinstance(lengths, int):
+            return [plane[row] for row in range(lengths)]
+        return [row[..., :length] for row, length in zip(plane, lengths)]
 
     def _host_dtype(self, dtype):
         return self.xp.dtype(dtype)
@@ -399,19 +451,23 @@ class Context:
         """Download a batch once and return its rows as separate host arrays.
 
         ``lengths`` trims the last axis of each row. An integer keeps that many rows
-        whole. Rows bound for a process stage are written to shared memory.
+        whole. Rows bound for a process stage are written to shared memory, straight
+        from the device unless rows of several dimensions are trimmed.
         """
         if hasattr(lengths, "__len__"):
             lengths = [index(length) for length in lengths]
         else:
             lengths = index(lengths)
-        plane = self._download(trim(batch, lengths))
+        batch = trim(batch, lengths)
+        rows = self._shared_rows(batch, lengths)
+        if rows is None:
+            rows = detach(self._download(batch), lengths, self.shared_output)
         if self.device == "cuda":
-            self.downloaded += plane.nbytes
+            self.downloaded += batch.nbytes
             if self.activity is not None:
                 self.activity["downloads"] += 1
                 self.activity["synchronizations"] += 1
-        return detach(plane, lengths, self.shared_output)
+        return rows
 
     def metrics(self):
         """Report transfers through this context and process-wide CuPy pool occupancy."""

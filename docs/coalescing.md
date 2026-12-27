@@ -83,12 +83,23 @@ the bins of a transform, so interpret frequencies by the padded length.
 
 ## Transfers
 
-A coalescing CUDA stage defaults to `concurrency=2`. Each worker runs on its own
-stream when the neighbouring stages are on the host, so one batch transfers while
-another computes. Page-locked blocks come from the library's pool and are reused.
+A coalescing CUDA stage defaults to `concurrency=2`. Each call runs on a stream of its
+own when the neighbouring stages are on the host, so one batch transfers while another
+computes. Allocators cache blocks per stream, so calls hand their stream on when they
+end and a pool never holds more streams than calls at once. Page-locked blocks come
+from the library's pool and are reused.
 Arrays larger than a pipe leave a process worker through shared memory. `collate`
-reads them in place and `split` writes the rows for a following process stage straight
-into shared memory. Each payload in flight holds a file descriptor. Past half of
+reads them in place. `split` downloads the rows for a following process stage straight
+into page-locked shared memory. Rows of several dimensions that are trimmed are
+gathered from staging instead.
+
+That memory is reused, as fresh pages cost more than the transfer. A worker locks the
+file it maps, and the lock ends when its last array is gone or the process dies, so a
+block is written again only once nobody reads it. Idle blocks hold no more than the
+most in use at once. They are released when admission runs short of host memory and
+when the run ends.
+
+Each payload in flight holds a file descriptor. Past half of
 `ulimit -n` the pipeline falls back to pickling, so raise it for wide windows.
 Return rows from `ctx.split` or other arrays that own their storage.
 

@@ -57,9 +57,8 @@ class TensorContext(Context):
             self.plans.clear()
             self.xp.cuda.empty_cache()
 
-    def overlap(self):
-        """Run on a stream of this context, so workers' transfers and kernels overlap."""
-        return self.xp.cuda.stream(self._private if self.plans else None)
+    def _on(self, stream):
+        return self.xp.cuda.stream(stream)
 
     @cached_property
     def xp(self):
@@ -135,10 +134,25 @@ class TensorContext(Context):
     def _upload(self, staged, _plane):
         return staged.to(self.device, non_blocking=True)
 
-    def _download(self, array):
-        staged, plane = self._staging(array.shape, array.dtype)
+    def _download(self, array, plane=None):
+        if plane is None:
+            staged, plane = self._staging(array.shape, array.dtype)
+        else:
+            staged = self.xp.from_numpy(plane)
         staged.copy_(array.detach())
         return plane
+
+    @staticmethod
+    def _numpy_dtype(array):
+        return str(array.dtype).rpartition(".")[2]
+
+    @cached_property
+    def _pinning(self):
+        runtime = self.xp.cuda.cudart()
+        return (
+            lambda *span: int(runtime.cudaHostRegister(*span)),
+            runtime.cudaHostUnregister,
+        )
 
     def _host_dtype(self, dtype):
         return dtype
@@ -149,6 +163,9 @@ class TensorContext(Context):
         if samples.ndim == 0 or samples.shape[-1] < length:
             raise ValueError("expected at least one full frame")
         return samples.unfold(-1, length, hop)
+
+    def _ordinal(self):
+        return self.xp.cuda.current_device()
 
     def _stream(self):
         return self.xp.cuda.current_stream()
