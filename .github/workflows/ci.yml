@@ -22,7 +22,12 @@ jobs:
       - run: pylint --ignore=test_example.py,replay.py gateburner tests examples
       - run: python -m gateburner check --static
       - run: bash tools/negative.sh
-      - run: pysayme check --behaviour --vectorize
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/pysayme
+          key: pysayme-${{ runner.os }}-${{ matrix.python }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: pysayme-${{ runner.os }}-${{ matrix.python }}-
+      - run: pysayme check --behaviour
       - run: pytest -n auto --dist=worksteal --cov=gateburner --cov-report=term-missing --cov-fail-under=86
       - run: bash tools/efficiency.sh ${BASE:+"$BASE"}
         env:
