@@ -185,9 +185,10 @@ def test_module_precision(tmp_path):
         "    return y.double()\n",
         encoding="utf8",
     )
-    first, second = policy.findings(path)
-    assert "3: untyped device transfer (torch.as_tensor)" in first
-    assert "4: excess precision (y.double)" in second
+    assert [issue.partition("module.py:")[2] for issue in policy.findings(path)] == [
+        "3: untyped device transfer (torch.as_tensor)",
+        "4: excess precision (y.double)",
+    ]
 
 
 def test_reference(tmp_path, monkeypatch):
