@@ -42,6 +42,20 @@ def trim(batch, lengths):
     return batch
 
 
+def lease(nbytes, shared):
+    """An arena for rows a process reads, or none where a pipe or the heap serves."""
+    return Arena(nbytes) if shared and nbytes > PIPE and Arena.spare() else None
+
+
+def whole(batch, lengths):
+    """Whether every row can be sent as it lies, without gathering its trimmed parts."""
+    return (
+        isinstance(lengths, int)
+        or batch.ndim == 2
+        or min(lengths, default=0) == batch.shape[-1]
+    )
+
+
 def detach(plane, lengths, shared):
     """Copy trimmed rows out of staging, into one arena when a process reads them."""
     numpy = import_module("numpy")
@@ -49,12 +63,12 @@ def detach(plane, lengths, shared):
     if not isinstance(lengths, int):
         rows = [row[..., :length] for row, length in zip(plane, lengths)]
     ends = list(accumulate((row.nbytes + 63) & ~63 for row in rows))
-    if not (shared and ends and ends[-1] > PIPE and Arena.spare()):
+    store = lease(ends[-1] if ends else 0, shared)
+    if store is None:
         return [numpy.array(row) for row in rows]
-    store = Arena(ends[-1]).map()
     result = []
     for row, start in zip(rows, (0, *ends)):
-        view = numpy.ndarray(row.shape, row.dtype, store, start)
+        view = store.array(row.shape, row.dtype, start)
         view[...] = row
         result.append(view)
     return result

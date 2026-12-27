@@ -14,6 +14,7 @@ import psutil
 from .errors import PolicyTypeError
 from .profile import high_water, memory
 from .lanes import acquire
+from .transport import SLABS
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +375,9 @@ class Admission:
             self.refresh_at = 0.0
         limit = self.capacity()
         if not (cost if alone else self.used + cost).fits(limit):
+            host = cost.host + (0 if alone else self.used.host)
+            if host > limit.host and self._recycled():
+                return self.lease(cost, label, alone)
             self.blocked = f"{label} needs {cost.fields()}, limit {limit.fields()}"
             if alone:
                 raise MemoryError(self.blocked)
@@ -381,6 +385,13 @@ class Admission:
         self.blocked = ""
         self.used += cost
         self.leased += cost
+        return True
+
+    def _recycled(self):
+        """Whether closing idle shared memory changed the free figure under pressure."""
+        if not SLABS.clear():
+            return False
+        self.refresh_at = 0.0
         return True
 
     def release(self, cost):
@@ -407,6 +418,8 @@ class Admission:
                 or self.persistent.host + self.unavailable.host > self.budget.host
                 else "gpu"
             )
+            if kind == "host" and self._recycled():
+                return self.admit(item, active, automatic)
             self.blocked = (
                 f"{item.label} needs {getattr(request,kind)} {kind} bytes, "
                 f"available {getattr(limit,kind)} after persistent reservations"

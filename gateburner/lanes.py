@@ -1,6 +1,6 @@
 """Single-worker queues with deterministic key routing and owner-local leases."""
 
-from concurrent.futures import BrokenExecutor
+from concurrent.futures import BrokenExecutor, ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 import threading
 from weakref import ref
@@ -50,13 +50,19 @@ class Lanes:
         )
         self.workers = {}
         self.latest = [None] * width
-        self.stack = ExitStack()
 
     def __enter__(self):
         return self
 
+    def _stop(self, *exc):
+        """Workers take their time to exit, so they do it together."""
+        if self.workers:
+            with ThreadPoolExecutor(len(self.workers)) as closers:
+                list(closers.map(lambda p: p.__exit__(*exc), self.workers.values()))
+
     def __exit__(self, *exc):
-        with self.stack, ExitStack() as drain:
+        with ExitStack() as drain:
+            drain.push(self._stop)
             for pool in self.workers.values():
                 with suppress(BrokenExecutor):
                     future = pool.submit(_release, "release resources")
@@ -82,9 +88,7 @@ class Lanes:
         )
         if index not in self.workers:
             directory = self.directory.with_name(f"{self.directory.name}-{index}")
-            self.workers[index] = self.stack.enter_context(
-                self.cls(1, profile_dir=directory, **self.options)
-            )
+            self.workers[index] = self.cls(1, profile_dir=directory, **self.options)
         future = self.workers[index].submit(fn, *args)
         self.latest[index] = ref(future)
         return future
