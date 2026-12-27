@@ -62,6 +62,135 @@ def test_negative_controls(tmp_path, monkeypatch, operation, message):
         main()
 
 
+_DOUBLES = """x.double()
+x.cdouble()
+x.sum().double().cpu
+torch.Tensor.double(x)
+xp.astype(x, xp.float64)
+xp.astype(x, "float64")
+space.zeros(8, dtype=space.complex128)
+ctx.xp.float64
+array_namespace(x).float64
+getattr(torch, "float64")
+wide
+torch.zeros(8, dtype=torch.float64)
+torch.linspace(0, 1, 8, dtype=torch.float64)
+torch.sum(x, dtype=torch.float64)
+torch.zeros(8, dtype=float)
+x.to(torch.float64)
+x.to("float64")
+x.to(device=x.device, dtype=torch.complex128)
+x.to(torch.float64 if flag else torch.float32)
+x.astype("<f8")
+np.zeros(8, dtype="complex128")
+x.type(torch.DoubleTensor)
+x.type("torch.cuda.DoubleTensor")
+torch.set_default_dtype(torch.float64)
+torch.set_default_tensor_type("torch.DoubleTensor")
+x.double() == x""".splitlines()
+_TRANSFERS = """torch.as_tensor(np.ones(8), device="cuda")
+torch.as_tensor(x, device="cuda")
+torch.as_tensor(x, None, x.device)
+torch.as_tensor(x, dtype=x.dtype, device="cuda")
+torch.tensor(x, device=torch.device("cuda"))
+torch.asarray(x, device=where)
+torch.from_numpy(np.ones(8)).cuda()
+torch.from_numpy(x).pin_memory().to("cuda", non_blocking=True)
+torch.from_numpy(x).to(where)
+x.to(device=where)
+x.to(0)
+x.reshape(2, 4).T.cuda()
+np.concatenate(x).to(where)
+cp.asarray(np.ones(8))
+cp.array(x)
+ctx.xp.asarray(x)""".splitlines()
+_SINGLES = """torch.as_tensor(x, dtype=torch.float32, device="cuda")
+torch.as_tensor(x, torch.float32, "cuda")
+torch.as_tensor(x, dtype=torch.complex64 if flag else torch.float32, device="cuda")
+torch.as_tensor(x.astype(np.float32), device="cuda")
+torch.tensor([1.0, 2.0], device="cuda")
+torch.as_tensor(x)
+torch.as_tensor(x, device="cpu")
+torch.as_tensor(x, device=host)
+torch.from_numpy(x.astype(np.complex64)[2:].reshape(2, 4)).cuda()
+torch.from_numpy(x).to("cuda", torch.float32)
+torch.from_numpy(x).float().cuda()
+x.to(torch.int64)
+x.to(x.dtype)
+x.type(torch.FloatTensor)
+x.astype("f4")
+x.astype(d)
+x.float()
+x.view(2, 4)
+cp.asarray(x, np.float32)
+cp.asarray([1, 2])
+np.asarray(x)
+ctx.asarray(x)
+torch.complex(x, x)
+torch.zeros(8, dtype=torch.float)
+torch.set_default_dtype(torch.float32)
+x.dtype == np.float64
+x.dtype in (torch.float64, torch.complex128)
+isinstance(x, np.float64)
+{"float64": 1}["float64"]""".splitlines()
+
+
+def _stage(tmp_path, expression, device="cuda", precision="single"):
+    """Findings for one expression in a decorated kernel."""
+    source = tmp_path / "kernel.py"
+    source.write_text(
+        "import cupy as cp\nimport gateburner as gb\nimport numpy as np\nimport torch\n"
+        "from array_api_compat import array_namespace\nfrom torch import float64 as wide\n"
+        f"@gb.stage(device={device!r}, precision={precision!r})\n"
+        "def kernel(x, where, flag, d, ctx):\n"
+        "    if flag:\n        xp, host = array_namespace(x), torch.device('cpu')\n"
+        "    space = ctx.namespace(x)\n"
+        f"    return {expression}\n",
+        encoding="utf8",
+    )
+    return list(policy.stages(source))
+
+
+@pytest.mark.parametrize("expression", _DOUBLES)
+def test_doubles(tmp_path, expression):
+    """A double dtype is refused by name, method and string on every namespace."""
+    found = _stage(tmp_path, expression)
+    assert any("kernel.py:12: excess precision" in issue for issue in found)
+    assert not _stage(tmp_path, expression, precision="double")
+
+
+@pytest.mark.parametrize("expression", _TRANSFERS)
+def test_untyped_transfers(tmp_path, expression):
+    """A raw move to a device must state the single dtype that arrives."""
+    found = _stage(tmp_path, expression)
+    assert any("kernel.py:12: untyped device transfer" in issue for issue in found)
+
+
+@pytest.mark.parametrize("expression", _SINGLES)
+def test_single_precision_forms(tmp_path, expression):
+    """Typed moves, narrow casts, host arrays and dtype comparisons pass."""
+    assert not _stage(tmp_path, expression)
+
+
+def test_host_namespace(tmp_path):
+    """A context's namespace is the host's in a CPU stage."""
+    assert not _stage(tmp_path, "ctx.xp.asarray(x)", device="cpu")
+
+
+def test_module_precision(tmp_path):
+    """The module mode applies the same rule in every scope."""
+    path = tmp_path / "module.py"
+    path.write_text(
+        "import torch\ndef load(x):\n    y = torch.as_tensor(x, device='cuda')\n"
+        "    return y.double()\n",
+        encoding="utf8",
+    )
+    assert [issue.partition("module.py:")[2] for issue in policy.findings(path)] == [
+        "3: untyped device transfer (torch.as_tensor)",
+        "4: excess precision (y.double)",
+    ]
+
+
 def test_reference(tmp_path, monkeypatch):
     """Allow explicit reference stages and ignore unrelated utility code."""
     monkeypatch.chdir(tmp_path)

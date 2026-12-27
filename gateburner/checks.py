@@ -1,45 +1,13 @@
 """Downstream kernel policy and PySayMe test gates."""
 
 import argparse
-import ast
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tomllib
 
-from .policy import bindings, stages
-
-_CPU = ("numpy.fft", "scipy.fft", "scipy.fftpack")
-_WIDE = {
-    "numpy.float64",
-    "numpy.complex128",
-    "cupy.float64",
-    "cupy.complex128",
-    "torch.float64",
-    "torch.complex128",
-}
-
-
-def findings(path):
-    """Check explicit CPU FFT calls and double precision in accelerated modules."""
-    tree = ast.parse(path.read_text(encoding="utf8"), filename=str(path))
-    names = bindings(tree.body, {})
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(
-            node.ctx, ast.Load
-        ):
-            continue
-        if isinstance(node, ast.Name):
-            key = node.id
-        elif isinstance(node.value, (ast.Name, ast.Attribute)):
-            key = ast.unparse(node)
-        else:
-            continue
-        root, _, tail = key.partition(".")
-        key = names.get(root, root) + ("." + tail if tail else "")
-        if key in _WIDE or key.rpartition(".")[0] in _CPU:
-            yield f"{path}:{node.lineno}: {key} violates accelerated single precision policy"
+from .policy import findings, stages
 
 
 def verify(tests, trace, baseline):

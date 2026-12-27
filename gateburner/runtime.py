@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 from importlib import import_module
+from importlib.util import find_spec
 import dis
 from functools import lru_cache
 import os
@@ -48,6 +49,13 @@ def _safe_locals(code):
     return (
         sys.version_info >= (3, 13)
         or dis.opmap["LOAD_FAST_AND_CLEAR"] not in code.co_code[::2]
+    )
+
+
+def _resident(value):
+    """Whether a value lives on a CUDA device."""
+    return getattr(value, "is_cuda", False) is True or hasattr(
+        type(value), "__cuda_array_interface__"
     )
 
 
@@ -114,6 +122,9 @@ class _Watch:
                 and self.strict
             ):
                 raise PolicyRuntimeError(f"untracked device operation {name}")
+        elif event == "return" and self.single:
+            if _resident(value) and _project(frame.f_back or frame):
+                _check(value)
         elif event == "call" and self.cuda:
             module = _module(frame)
             name = frame.f_code.co_name
@@ -136,7 +147,7 @@ class _Watch:
 
 
 def _torch_mode(watch):
-    if "torch" not in sys.modules:
+    if "torch" not in sys.modules and not (watch.cuda and find_spec("torch")):
         return nullcontext()
     base = import_module("torch.utils._python_dispatch").TorchDispatchMode
 

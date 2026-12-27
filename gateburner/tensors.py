@@ -71,7 +71,12 @@ class TensorContext(Context):
             raise PolicyTypeError("DSP FFT requires float32 or complex64 samples")
 
     def check_precision(self, dtype):
-        if self.single and dtype in (self.xp.float64, self.xp.complex128):
+        if self.single and dtype in (
+            self.xp.float64,
+            self.xp.complex128,
+            float,
+            complex,
+        ):
             raise PolicyTypeError("double precision in single precision stage")
 
     def asarray(self, samples, dtype=None):
@@ -115,6 +120,7 @@ class TensorContext(Context):
 
     def host(self, array):
         """Detach an output and synchronize a device download."""
+        self._check_download(array)
         token = downloading.set(True)
         try:
             result = array.detach().cpu().numpy()

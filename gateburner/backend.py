@@ -234,6 +234,11 @@ class Context:
         if self.single and self.xp.dtype(dtype).char in "dDgG":
             raise PolicyTypeError("double precision in single precision stage")
 
+    def _check_download(self, array):
+        """Refuse a double a single precision stage computed on the device."""
+        if self.device == "cuda":
+            self.check_precision(array.dtype)
+
     def _stream(self):
         return self.xp.cuda.get_current_stream()
 
@@ -352,6 +357,7 @@ class Context:
         """Materialize a CPU array, synchronizing the device if necessary."""
         if self.device == "cpu":
             return self.xp.asarray(array)
+        self._check_download(array)
         result = self.xp.asnumpy(array)
         if self.activity is not None:
             self.activity["downloads"] += 1
@@ -459,6 +465,7 @@ class Context:
         else:
             lengths = index(lengths)
         batch = trim(batch, lengths)
+        self._check_download(batch)
         rows = self._shared_rows(batch, lengths)
         if rows is None:
             rows = detach(self._download(batch), lengths, self.shared_output)
