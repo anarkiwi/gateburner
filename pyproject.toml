@@ -33,6 +33,8 @@ include = ["gateburner*"]
 
 [tool.pysayme]
 roots = ["gateburner", "examples", "tools", "tests"]
+strict-roots = true
+strict-reasons = true
 vectorize = true
 trace-output = "build/trace.jsonl"
 trace-memory = true
