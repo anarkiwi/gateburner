@@ -96,16 +96,21 @@ class Stage:
     coalesce: object = None
     plan_cache: int | None = None
 
+    @property
+    def single(self):
+        """Whether runtime checks hold this stage to single precision."""
+        return (self.strict or self.dsp) and self.precision == "single"
+
     def payload(self, result):
         """Validate signal arrays while accounting all outputs, including metadata."""
-        single = (self.strict or self.dsp) and self.precision == "single"
+        single = self.single
         if single and self.signal_output is not None:
             select = self.signal_output
             footprint(
                 [select(r) for r in result] if self.coalesce else select(result),
                 single=True,
             )
-            single = False
+            return footprint(result, resident=True)
         return footprint(result, single=single)
 
     def __post_init__(self):
@@ -215,6 +220,16 @@ def _call(spec, value, ctx):
     return result
 
 
+def _check_entry(spec, value, ctx):
+    """Refuse device doubles passed in and a default dtype that would create more."""
+    if not spec.single:
+        return
+    if spec.device == "cuda":
+        footprint(value, resident=True, role="input")
+    if spec.backend == "torch":
+        ctx.check_precision(ctx.xp.get_default_dtype())
+
+
 def _compute(spec, value, outlet, next_device):
     """Run one call. The outlet is true to snapshot the result in shared memory for a
     process, or the path of an arena that a process worker fills.
@@ -254,6 +269,7 @@ def _compute(spec, value, outlet, next_device):
     )
     try:
         with ctx.overlap() if private else nullcontext(), monitor as activity:
+            _check_entry(spec, value, ctx)
             with audit(spec.device, spec.precision, strict=spec.strict, dsp=spec.dsp):
                 for factory in spec.resources:
                     factory(ctx)

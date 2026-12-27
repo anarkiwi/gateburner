@@ -23,8 +23,7 @@ gateburner check --baseline /baseline/kernel-allocations.jsonl
 
 Static discovery scans decorated stages and directly called same-module helpers.
 It resolves direct imports and simple aliases, flags CPU FFTs under auto or CUDA,
-untracked device transfers, nested pools, common double allocations and dtype
-conversions. Declare reference stages with `device="cpu", precision="double"`.
+untracked device transfers, nested pools and double precision. Declare reference stages with `device="cpu", precision="double"`.
 The optional device and precision fields under tool.gateburner set static audit
 defaults for unspecified options. They do not change execution policy.
 
@@ -35,6 +34,31 @@ The standalone module mode described in [backend](backend.md) remains available.
 Source checks cannot resolve dynamically loaded code, arbitrary aliasing, every
 dtype promotion, or distinguish every parameterless get method from a transfer.
 Use numerical tests and runtime diagnostics alongside static checks.
+
+### Double precision
+
+Two rules hold in every scope checked at single precision:
+
+- **No double dtype.** A reference to one is refused on any namespace, as in
+  `torch.float64`, `xp.complex128` or `getattr(xp, "float64")`. So are `double()`
+  and `cdouble()`, and a double string or builtin where a call takes a dtype.
+  Comparisons, annotations and `isinstance` tests may name one.
+- **No untyped device transfer.** A raw move must state the dtype that arrives.
+  This covers `as_tensor`, `tensor` and `asarray` with a device, `cuda()`,
+  `to(device)`, and `asarray` on CuPy or a context's `xp`. Use `ctx.asarray`,
+  pass a dtype as in `x.to(device, torch.float32)`, or narrow in the same
+  expression as in `torch.from_numpy(x.astype(np.float32)).cuda()`.
+  `dtype=x.dtype` states no single dtype. Indices and masks need theirs stated.
+
+A dtype held in a variable the check cannot resolve is not a double dtype to the
+first rule and states nothing to the second. `xp.asarray(x)` without a device
+passes on a namespace taken from an array, as it may be a host one.
+
+At runtime `ctx.asarray` narrows by default. Single-precision stages refuse a wide
+dtype requested from the context, device doubles at input, output and download, and
+a double Torch default dtype. These checks run once per transfer or stage call. A
+device double made and consumed inside a stage is left to the
+[runtime audit](runtime.md).
 
 Before dispatch, `gb.run` checks source-backed stage functions and declared
 resource factories. A helper decorated with an explicit precision sets the
@@ -64,7 +88,8 @@ repeated FFTs, discarded results and increased copy volume.
 
 Run `gateburner.policy.dsp_violations(path)` on each Python module in the
 application, including offline controls and indirect worker callbacks. The
-iterator reports file and line for direct transform calls, wide dtype requests,
+iterator reports file and line for direct transform calls, double dtypes including
+those only compared or used as annotations, untyped device transfers,
 implicit double allocations and NumPy operations that compute in double.
 The check resolves imports and simple aliases. It cannot infer arbitrary
 runtime types or inspect compiled libraries.

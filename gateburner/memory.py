@@ -87,24 +87,30 @@ def _location(value, target, seen):
     return None
 
 
-def footprint(value, *, single=False):
-    """Count distinct array objects without copies and optionally validate output precision."""
+def footprint(value, *, single=False, resident=False, role="output"):
+    """Count distinct array objects without copies and optionally refuse double precision.
+
+    ``single`` holds every array to single precision and ``resident`` only device arrays.
+    """
     host = gpu = 0
     for leaf in _leaves(value):
         if isinstance(leaf, (bytes, bytearray)):
             host += len(leaf)
             continue
         dtype = getattr(leaf, "dtype", None)
+        device = getattr(leaf, "is_cuda", False) or hasattr(
+            leaf, "__cuda_array_interface__"
+        )
         if (
-            single
+            (single or resident and device)
             and dtype is not None
             and str(dtype).rsplit(".", 1)[-1]
             in {"float64", "complex128", "float128", "complex256"}
         ):
             location = _location(value, leaf, set())
             raise PolicyTypeError(
-                f"double precision output from single precision stage: "
-                f"output{location} has dtype {dtype}"
+                f"double precision {role} of single precision stage: "
+                f"{role}{location} has dtype {dtype}"
             )
         size = getattr(leaf, "nbytes", None)
         if size is None:
@@ -112,7 +118,7 @@ def footprint(value, *, single=False):
             if width is None:
                 continue
             size = math.prod(leaf.shape) * width
-        if getattr(leaf, "is_cuda", False) or hasattr(leaf, "__cuda_array_interface__"):
+        if device:
             gpu += int(size)
         else:
             host += int(size)

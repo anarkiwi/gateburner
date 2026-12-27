@@ -71,6 +71,46 @@ def test_resident_fft(device):
     )
 
 
+def test_double_defaults(tmp_path):
+    """Builtin dtypes and a double default cannot widen a single precision stage."""
+    torch = pytest.importorskip("torch")
+
+    @gb.stage(backend="torch", executor="thread")
+    def allocate(value):
+        return torch.zeros(value).float()
+
+    ctx = gb.TensorContext("cpu")
+    with ctx.measure(), pytest.raises(TypeError, match="double precision"):
+        ctx.asarray([1.0], dtype=float)
+    assert list(gb.run([3], allocate, profile_dir=tmp_path / "single"))
+    torch.set_default_dtype(torch.float64)
+    try:
+        with pytest.raises(TypeError, match="double precision"):
+            list(gb.run([3], allocate, profile_dir=tmp_path / "double"))
+    finally:
+        torch.set_default_dtype(torch.float32)
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+def test_device_inputs(narrow, tmp_path):
+    """A CUDA stage takes host doubles for its context to narrow, not device doubles."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    @gb.stage(device="cuda", backend="torch")
+    def load(value, ctx):
+        return ctx.host(ctx.asarray(value))
+
+    if narrow:
+        (got,) = gb.run([np.ones(4)], load, profile_dir=tmp_path)
+        assert got.dtype == np.float32
+        return
+    wide = torch.ones(4, dtype=torch.float64, device="cuda")
+    with pytest.raises(TypeError, match="double precision input"):
+        list(gb.run([wide], load, profile_dir=tmp_path))
+
+
 def test_read_only_input():
     """A tensor may safely mutate a copy of a read-only source."""
     pytest.importorskip("torch")

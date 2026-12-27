@@ -1,10 +1,14 @@
 """Runtime controls on indirect operations and intermediate widths."""
 
 import sys
+from types import FunctionType, SimpleNamespace
+
 import numpy as np
 import pytest
 from scipy import fft, signal
+import gateburner as gb
 from gateburner.backend import Context, resolve_device
+from gateburner.memory import footprint
 from gateburner.runtime import audit
 
 
@@ -80,10 +84,64 @@ def test_torch(monkeypatch):
             invoke(torch.fft.fft, x)
 
 
+class Resident:
+    """The attributes of a CuPy array that the checks read."""
+
+    __module__ = "cupy"
+    __cuda_array_interface__ = {}
+    nbytes = 64
+    dtype = None
+
+    def __init__(self, dtype):
+        self.dtype = np.dtype(dtype)
+
+    def astype(self, dtype):
+        """Convert as a library call would."""
+        return Resident(dtype)
+
+
+def convert(dtype):
+    """The body of a library function."""
+    return Resident(dtype)
+
+
+def test_transient_device_double(monkeypatch):
+    """A double that a library function returns is caught before it is narrowed."""
+    monkeypatch.setenv("GATEBURNER_AUDIT", "1")
+    library = {"__name__": "cupy", "Resident": Resident}
+    load = FunctionType(convert.__code__, library)
+    with audit("cuda", "single"):
+        load("f4")
+    with audit("cuda", "double"):
+        load("f8").astype("f4")
+    with pytest.raises(TypeError, match="wide intermediate float64"):
+        with audit("cuda", "single"):
+            load("f8").astype("f4")
+
+
+def test_device_boundaries():
+    """Stage payloads and downloads refuse device doubles and leave host metadata."""
+    wide = Resident(np.float64)
+    assert footprint([np.ones(2), Resident("f4")], resident=True) == gb.Cost(16, 64)
+    with pytest.raises(TypeError, match=r"input of single .* input\[0\] has"):
+        footprint([wide], resident=True, role="input")
+    chosen = gb.Stage(abs, device="cuda", signal_output=lambda _: ())
+    assert chosen.payload({"time": np.ones(2)}).host == 16
+    with pytest.raises(TypeError, match="double precision output"):
+        chosen.payload({"time": wide})
+    ctx = Context("cpu")
+    ctx.device = "cuda"
+    ctx.xp = SimpleNamespace(dtype=np.dtype, asnumpy=lambda x: x)
+    assert ctx.host(wide) is wide
+    ctx.strict = True
+    with pytest.raises(TypeError, match="double precision"):
+        ctx.host(wide)
+    with pytest.raises(TypeError, match="double precision"):
+        ctx.split(np.ones((2, 4)), 2)
+
+
 def test_pipeline_audit(monkeypatch, tmp_path):
     """Enforce dynamic checks around the submitted callable, including helpers."""
-    import gateburner as gb  # pylint: disable=import-outside-toplevel
-
     monkeypatch.setenv("GATEBURNER_AUDIT", "1")
     kernel = gb.Stage(invoke_copy, executor="thread")
     with pytest.raises(RuntimeError, match="repeated array copy"):

@@ -2,8 +2,28 @@
 
 import ast
 import inspect
+import re
 from functools import lru_cache, partial
 from pathlib import Path
+
+
+def _dotted(call):
+    """Owner expression and last name of a call's target."""
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        return func.value, func.attr
+    return None, func.id if isinstance(func, ast.Name) else ""
+
+
+def _call_key(call, names):
+    """Resolve calls that yield a module, an attribute or a device."""
+    _, op = _dotted(call)
+    literal = call.args and isinstance(call.args[-1], ast.Constant)
+    if op == "getattr" and len(call.args) > 1:
+        return f"{_key(call.args[0], names)}.{_key(call.args[1], names)}"
+    if op in {"import_module", "device"} and literal:
+        return _key(call.args[-1], names)
+    return "xp" if op.endswith(("namespace", "namespace__", "array_module")) else ""
 
 
 def _key(node, names):
@@ -13,13 +33,38 @@ def _key(node, names):
         return f"{_key(node.value,names)}.{node.attr}"
     if isinstance(node, ast.Constant):
         return str(node.value)
+    if isinstance(node, ast.Call):
+        return _call_key(node, names)
     return ""
+
+
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _statements(body):
+    """Statements of one scope in source order, including nested blocks."""
+    for node in body:
+        yield node
+        if not isinstance(node, _SCOPES):
+            for field in ("body", "orelse", "finalbody"):
+                yield from _statements(getattr(node, field, ()))
+            for block in (*getattr(node, "handlers", ()), *getattr(node, "cases", ())):
+                yield from _statements(block.body)
+
+
+def _pairs(target, value):
+    """Match assigned names to their values, unpacking tuple displays."""
+    if isinstance(target, ast.Name):
+        yield target.id, value
+    elif isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple):
+        for pair in zip(target.elts, value.elts):
+            yield from _pairs(*pair)
 
 
 def bindings(body, outer):
     """Resolve direct imports and assignments in one scope."""
     names = outer.copy()
-    for node in body:
+    for node in _statements(body):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".")[0]
@@ -27,11 +72,21 @@ def bindings(body, outer):
         elif isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 names[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    names[target.id] = _key(node.value, names) or target.id
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for name, value in _pairs(target, node.value):
+                    names[name] = _key(value, names) or name
     return names
+
+
+def scoped(node, names):
+    """Yield every node below with the names bound in its scope."""
+    if isinstance(node, _SCOPES):
+        names = bindings(node.body, names)
+    yield node, names
+    for child in ast.iter_child_nodes(node):
+        yield from scoped(child, names)
 
 
 _DEFAULTS = {
@@ -48,24 +103,89 @@ _DEFAULTS = {
     "logspace": 5,
     "geomspace": 4,
 }
-_WIDE = {
-    "float64",
-    "complex128",
-    "double",
-    "cdouble",
-    "float",
-    "complex",
-    "f8",
-    "c16",
-    "d",
-    "D",
-    "longdouble",
-    "float_",
-    "complex_",
-    "float128",
-    "complex256",
-    "clongdouble",
-}
+_DOUBLE = re.compile(
+    r"(?P<wide>c?(long)?double|float(64|128|_)|complex(128|256|_)|(Complex)?DoubleTensor)"
+)
+_NARROW = re.compile(
+    r"u?int(\d+|c|p)?|(b?float|complex)(16|32|64)|c?(half|float|single)|long|short"
+    r"|bool_?|byte|real|\w+Tensor"
+)
+_BUILTINS = re.compile(r"(?P<wide>float|complex)|int|bool")
+_CODES = re.compile(
+    r"(?P<wide>float|complex|[dDgG]|f(8|16)|c(16|32))|[?efF]|[biu]\d|f[24]|c8|"
+    + _NARROW.pattern
+)
+_CASTS = frozenset(
+    "float half bfloat16 cfloat chalf bool byte char short int long".split()
+)
+_ADOPT = frozenset(
+    "as_tensor tensor from_numpy asarray asanyarray array "
+    "ascontiguousarray asfortranarray".split()
+)
+_LAYOUT = _ADOPT.union(
+    "clone contiguous copy cuda detach flatten permute pin_memory ravel reshape "
+    "squeeze swapaxes to transpose unsqueeze view".split()
+)
+_CPU_FFT = ("numpy.fft.", "scipy.fft.", "scipy.fftpack.")
+_TARGETS = {"device", "dtype", "other"}
+_INSPECTORS = {"isinstance", "issubclass", "issubdtype", "can_cast", "finfo"}
+
+
+def _arrays(module):
+    return module in {"numpy", "cupy", "xp"} or module.endswith(".xp")
+
+
+def _width(node, names):
+    """True for a double dtype, False for a narrower one, None if unresolved."""
+    if isinstance(node, (ast.IfExp, ast.BoolOp)):
+        choices = getattr(node, "values", None) or (node.body, node.orelse)
+        widths = {_width(choice, names) for choice in choices}
+        return True if True in widths else None if None in widths else False
+    key = _key(node, names).lstrip("<>=|")
+    name = key.rpartition(".")[2]
+    names_itself = isinstance(node, ast.Name) and key == node.id
+    known = _NARROW if "." in key else _BUILTINS if names_itself else _CODES
+    found = _DOUBLE.fullmatch(name) or known.fullmatch(name)
+    return None if found is None else bool(found.groupdict().get("wide"))
+
+
+def _names_double(node, names):
+    """Whether an expression refers to a double dtype or a cast to one."""
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        if not isinstance(node.ctx, ast.Load):
+            return False
+    elif not (isinstance(node, ast.Call) and _dotted(node)[1] == "getattr"):
+        return False
+    owner, dot, name = _key(node, names).rpartition(".")
+    if not dot or not _DOUBLE.fullmatch(name):
+        return False
+    return (
+        name not in {"double", "cdouble"}
+        or _arrays(owner)
+        or owner.split(".")[0] == "torch"
+    )
+
+
+def _inspected(nodes):
+    """References that compare or annotate a dtype without producing values of it."""
+    pending = []
+    for node, names in nodes:
+        if isinstance(node, ast.Compare):
+            pending += [node.left, *node.comparators]
+        elif isinstance(node, ast.Call):
+            if _key(node.func, names).rpartition(".")[2] in _INSPECTORS:
+                pending += node.args
+        elif isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation:
+            pending += ast.walk(node.annotation)
+        elif isinstance(node, ast.FunctionDef) and node.returns:
+            pending += ast.walk(node.returns)
+    found = set()
+    while pending:
+        node = pending.pop()
+        found.add(id(node))
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            pending += node.elts
+    return found
 
 
 def _violation(call, key, names, device, precision, strict, dsp):
@@ -82,12 +202,7 @@ def _violation(call, key, names, device, precision, strict, dsp):
     if (
         op not in {"set_backend", "next_fast_len", "fftfreq", "rfftfreq"}
         and (device != "cpu" or dsp)
-        and module
-        in {
-            "numpy.fft",
-            "scipy.fft",
-            "scipy.fftpack",
-        }
+        and key.startswith(_CPU_FFT)
     ):
         return "CPU FFT"
     if dsp and key in {"numpy.interp", "numpy.polyfit", "numpy.linalg.lstsq"}:
@@ -99,7 +214,7 @@ def _violation(call, key, names, device, precision, strict, dsp):
             op in {"get", "cpu"} and not call.args and not call.keywords
         ):
             return "untracked device transfer"
-    return _precision(call, key, names, module, op) if precision != "double" else None
+    return _implicit(call, names, module, op) if precision != "double" else None
 
 
 def _random_draw(call, module, op):
@@ -128,40 +243,150 @@ def _floating_literal(node, names):
     }
 
 
-def _precision(call, key, names, module, op):
-    array_module = module in {"numpy", "cupy", "xp"} or module.endswith(".xp")
-    slot = _DEFAULTS.get(op) if array_module else None
-    if _random_draw(call, module, op):
-        if op in {"normal", "uniform"}:
-            return "implicit double random draw"
-        slot = 1
-    if array_module and op == "full":
-        fill = next((kw.value for kw in call.keywords if kw.arg == "fill_value"), None)
-        if len(call.args) > 1:
-            fill = call.args[1]
-        if len(call.args) > 2 or _floating_literal(fill, names):
-            slot = 2
-    if (
-        op == "astype"
-        or (op == "view" and call.args)
-        or key in {"numpy.dtype", "cupy.dtype"}
-    ):
+def _fill(call, op):
+    """The value whose own type gives an untyped array its dtype."""
+    slot = {"array": 0, "asarray": 0, "full": 1}.get(op)
+    if slot is None:
+        return None
+    named = (kw.value for kw in call.keywords if kw.arg == "fill_value")
+    return call.args[slot] if len(call.args) > slot else next(named, None)
+
+
+def _dtype(call, module, op):
+    """The argument in a call's dtype position, or None where it states none."""
+    slot = _DEFAULTS.get(op) if _arrays(module) else None
+    if op == "astype":
+        slot = int(_arrays(module))
+    elif op in {"dtype", "view", "set_default_dtype", "set_default_tensor_type"}:
         slot = 0
-    if array_module and op in {"array", "asarray"} and call.args:
-        if len(call.args) > 1 or _floating_literal(call.args[0], names):
-            slot = 1
-    dtype = next((kw.value for kw in call.keywords if kw.arg == "dtype"), None)
-    if dtype is None and slot is not None and len(call.args) > slot:
-        dtype = call.args[slot]
-    if dtype is not None and isinstance(dtype, ast.Constant) and dtype.value is None:
-        dtype = None
-    if slot is not None and dtype is None:
-        return "implicit double allocation"
-    if _key(dtype, names).split(".")[-1] in _WIDE or (
-        (array_module or module == "torch") and op in _WIDE
+    elif op in _ADOPT:
+        slot = 1
+    elif op == "full" and _arrays(module):
+        slot = 2
+    elif op in {"standard_normal", "random"}:
+        slot = 1
+    value = next((kw.value for kw in call.keywords if kw.arg == "dtype"), None)
+    if value is None and slot is not None and len(call.args) > slot:
+        value = call.args[slot]
+    if isinstance(value, ast.Constant) and value.value is None:
+        return None
+    return value
+
+
+def _converted(call, op):
+    """Arguments of a tensor conversion that may give a dtype or a device."""
+    if op not in {"to", "type"} or not isinstance(call.func, ast.Attribute):
+        return []
+    return [*call.args, *(kw.value for kw in call.keywords if kw.arg in _TARGETS)]
+
+
+def _stated(node, names):
+    """Whether an expression itself names the dtype of the array it yields."""
+    while True:
+        if isinstance(node, ast.Subscript) or (
+            isinstance(node, ast.Attribute) and node.attr in {"T", "mT", "real", "imag"}
+        ):
+            node = node.value
+            continue
+        if not isinstance(node, ast.Call):
+            break
+        module, _, op = _key(node.func, names).rpartition(".")
+        owner = _dotted(node)[0]
+        dtypes = [_dtype(node, module, op), *_converted(node, op)]
+        if any(d is not None and _width(d, names) is not None for d in dtypes):
+            return True
+        library = _arrays(module) or module == "torch"
+        if op in _CASTS and not node.args and not library:
+            return True
+        if op not in _LAYOUT:
+            return False
+        node = node.args[0] if (library or op in _ADOPT) and node.args else owner
+    return isinstance(node, (ast.Constant, ast.List, ast.Tuple)) and not any(
+        isinstance(part, (ast.Name, ast.Call)) for part in ast.walk(node)
+    )
+
+
+def _places(node, names):
+    """Whether an argument can name a device other than the host."""
+    if isinstance(node, ast.Constant):
+        target = str(node.value)
+        return target.isdigit() or target.startswith("cuda")
+    key = _key(node, names)
+    return (
+        _width(node, names) is None
+        and key != "cpu"
+        and key.rpartition(".")[2] != "dtype"
+    )
+
+
+def _moves(call, module, op, names, device):
+    """Whether a call can copy host values to a device outside a context."""
+    method = isinstance(call.func, ast.Attribute)
+    if op == "cuda":
+        return method and module != "torch"
+    if op == "to":
+        return any(_places(value, names) for value in _converted(call, op))
+    if op not in _ADOPT or not call.args:
+        return False
+    placed = [kw.value for kw in call.keywords if kw.arg == "device"]
+    if op == "as_tensor":
+        placed += call.args[2:3]
+    if placed:
+        return _places(placed[0], names)
+    return module == "cupy" or (device != "cpu" and module.endswith(".xp"))
+
+
+def _implicit(call, names, module, op):
+    """Find an allocation or draw whose unstated dtype defaults to double."""
+    if _dtype(call, module, op) is not None:
+        return None
+    if _random_draw(call, module, op):
+        kind = "random draw" if op in {"normal", "uniform"} else "allocation"
+        return f"implicit double {kind}"
+    if op == "astype" or (
+        _arrays(module)
+        and (op in {*_DEFAULTS, "dtype"} or _floating_literal(_fill(call, op), names))
     ):
-        return "excess precision"
+        return "implicit double allocation"
     return None
+
+
+def _excess(node, names, device):
+    """Yield double dtypes by name, method or string, and transfers that may carry one."""
+    if _names_double(node, names):
+        yield node.lineno, "excess precision", _key(node, names)
+    if not isinstance(node, ast.Call):
+        return
+    key = _key(node.func, names)
+    module, _, op = key.rpartition(".")
+    for dtype in (_dtype(node, module, op), *_converted(node, op)):
+        if dtype is not None and _width(dtype, names):
+            name = _key(dtype, names) or ast.unparse(dtype)
+            yield dtype.lineno, "excess precision", name
+    if op in {"double", "cdouble"} and not node.args and not node.keywords:
+        yield node.lineno, "excess precision", key
+    if _moves(node, module, op, names, device) and not _stated(node, names):
+        yield node.lineno, "untyped device transfer", key
+
+
+def _issues(nodes, settings, inspected=frozenset()):
+    """Yield the line, kind and name of each violation of one policy."""
+    device, precision, *_ = settings
+    for node, names in nodes:
+        call = isinstance(node, ast.Call)
+        if call:
+            key = _key(node.func, names)
+            issue = _violation(node, key, names, *settings)
+            if issue:
+                yield node.lineno, issue, key
+        if precision != "double" and (call or id(node) not in inspected):
+            yield from _excess(node, names, device)
+
+
+def _report(path, found):
+    """Format distinct findings in order."""
+    for line, issue, key in dict.fromkeys(found):
+        yield f"{path}:{line}: {issue} ({key})"
 
 
 @lru_cache(maxsize=64)
@@ -201,16 +426,13 @@ def _scan(path, tree, roots):
         if policy in seen:
             continue
         seen.add(policy)
-        names = bindings(fn.body, outer)
-        for node in ast.walk(fn):
-            if not isinstance(node, ast.Call):
-                continue
-            key = _key(node.func, names)
-            if key in helpers:
-                pending.append(_helper(helpers[key], outer, *settings))
-            issue = _violation(node, key, names, *settings)
-            if issue:
-                yield f"{path}:{node.lineno}: {issue} ({key})"
+        nodes = list(scoped(fn, outer))
+        for node, names in nodes:
+            if isinstance(node, ast.Call):
+                key = _key(node.func, names)
+                if key in helpers:
+                    pending.append(_helper(helpers[key], outer, *settings))
+        yield from _report(path, _issues(nodes, settings, _inspected(nodes)))
 
 
 def stages(path, device="cpu", precision="single"):
@@ -265,20 +487,21 @@ def dsp_violations(path):
     """Check every scope of a DSP source file, including initialization and indirect callbacks."""
     path = Path(path)
     tree = _source(path, path.stat().st_mtime_ns)
-    outer = bindings(tree.body, {})
+    nodes = scoped(tree, bindings(tree.body, {}))
+    found = _issues(nodes, ("auto", "single", False, True))
+    yield from _report(path, (row for row in found if row[1] != "nested scheduler"))
 
-    def visit(node, names):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names = bindings(node.body, names)
-        if isinstance(node, ast.Call):
-            key = _key(node.func, names)
-            issue = _violation(node, key, names, "auto", "single", False, True)
-            if issue and issue != "nested scheduler":
-                yield f"{path}:{node.lineno}: {issue} ({key})"
-        elif isinstance(node, ast.Attribute) and node.attr in _WIDE:
-            if _key(node.value, names) in {"numpy", "cupy", "torch", "xp"}:
-                yield f"{path}:{node.lineno}: excess precision ({_key(node, names)})"
-        for child in ast.iter_child_nodes(node):
-            yield from visit(child, names)
 
-    yield from visit(tree, outer)
+def findings(path):
+    """Check CPU FFT references and device precision throughout an accelerated module."""
+    tree = _source(path, path.stat().st_mtime_ns)
+
+    def violations():
+        for node, names in scoped(tree, bindings(tree.body, {})):
+            if isinstance(node, (ast.Name, ast.Attribute)):
+                key = _key(node, names)
+                if isinstance(node.ctx, ast.Load) and key.startswith(_CPU_FFT):
+                    yield node.lineno, "CPU FFT", key
+            yield from _excess(node, names, "cuda")
+
+    yield from _report(path, violations())

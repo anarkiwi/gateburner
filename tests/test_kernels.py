@@ -75,7 +75,7 @@ def _inputs(count=100):
     return np.linspace(-2, 2, 3 * count, dtype=np.float32).reshape(3, count)
 
 
-def _solve(ctx, samples, accumulator=np.float64):
+def _solve(ctx, samples, accumulator):
     x = ctx.asarray(samples)
     out = ctx.xp.zeros_like(x)
     totals = ctx.xp.zeros(x.shape[1], accumulator)
@@ -110,14 +110,14 @@ def test_launch_matches_the_python_source(ctx):
     expected, sums = np.zeros_like(samples), np.zeros(samples.shape[1])
     for i in range(samples.shape[1]):
         _cell.py_func(samples, expected, sums, 2.0, i)
-    out, totals = _solve(ctx, samples)
+    out, totals = _solve(ctx, samples, np.float64)
     np.testing.assert_allclose(out, expected, rtol=1e-6)
     np.testing.assert_allclose(totals, sums, rtol=1e-6, atol=1e-6)
 
 
 def test_an_empty_launch_touches_nothing(ctx):
     """No items is not an error, since a filtered batch can be empty."""
-    out, totals = _solve(ctx, _inputs(0))
+    out, totals = _solve(ctx, _inputs(0), np.float64)
     assert out.shape == (3, 0) and totals.shape == (0,)
 
 
@@ -170,7 +170,9 @@ def test_a_stage_launches_within_its_thread_allowance(executor, tmp_path):
         gb.run(batches, stage, ordered=True, workers=2, profile_dir=tmp_path / "a")
     )
     for samples, out in zip(batches, got):
-        np.testing.assert_array_equal(out, _solve(gb.Context("cpu"), samples)[0])
+        np.testing.assert_array_equal(
+            out, _solve(gb.Context("cpu"), samples, np.float64)[0]
+        )
     counts = gb.Stage(_allowance, executor=executor)
     assert set(gb.run([0], counts, workers=1, profile_dir=tmp_path / "b")) == {1}
 
