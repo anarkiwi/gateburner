@@ -1,7 +1,9 @@
 """Lazy ranges with unique ownership and overlapping reads."""
 
 from collections import deque
-from dataclasses import dataclass, replace
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field, replace
+from operator import index
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,24 +37,53 @@ class Part:
         )
         if pivot - start < self.minimum:
             return ()
+        return self._child((start, pivot)), self._child((pivot, end))
+
+    def _child(self, core):
         lo, hi = self.read_range
         before, after = _sides(self.halo)
-        return (
-            replace(
-                self,
-                core_range=(start, pivot),
-                read_range=(lo, min(hi, pivot + after)),
-            ),
-            replace(
-                self,
-                core_range=(pivot, end),
-                read_range=(max(lo, pivot - before), hi),
-            ),
+        return replace(
+            self,
+            core_range=core,
+            read_range=(max(lo, core[0] - before), min(hi, core[1] + after)),
         )
 
     def owns(self, offset):
         """Assign an event by its anchor sample."""
         return self.core_range[0] <= offset < self.core_range[1]
+
+
+@dataclass(frozen=True, slots=True)
+class MappedPart(Part, ABC):
+    """Own an output interval and derive its input interval on every split."""
+
+    read_range: tuple[int, int] = field(init=False)
+    halo: int = field(default=0, init=False, repr=False)
+
+    def __post_init__(self):
+        start, stop = self.core_range
+        if (
+            not 0 <= start < stop
+            or self.alignment < 1
+            or start % self.alignment
+            or self.sample_bytes < 0
+        ):
+            raise ValueError("invalid mapped partition geometry")
+        if self.minimum is not None and (
+            self.minimum < 1 or self.minimum % self.alignment
+        ):
+            raise ValueError("invalid minimum partition size")
+        lo, hi = map(index, self.dependencies(self.core_range))
+        if not 0 <= lo <= hi:
+            raise ValueError("invalid input range")
+        object.__setattr__(self, "read_range", (lo, hi))
+
+    @abstractmethod
+    def dependencies(self, core_range):
+        """Return the clipped half-open input interval for absolute output indices."""
+
+    def _child(self, core):
+        return replace(self, core_range=core)
 
 
 def _sides(overlap):

@@ -345,7 +345,7 @@ def __getattr__(name):
         ("errors", ("PolicyViolation",)),
         ("dsp", ("DSP",)),
         ("memory", ("Cost", "resource", "footprint")),
-        ("work", ("Part", "partition")),
+        ("work", ("Part", "MappedPart", "partition")),
         ("tensors", ("TensorContext",)),
         ("backend", ("Context",)),
         ("kernels", ("Kernel",)),
