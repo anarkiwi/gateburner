@@ -262,3 +262,29 @@ For forward-looking reads use `partition(sources, size=step, overlap=(0, lookahe
 Each pair gives the extra samples before and after the owned core, rounded up to
 the alignment and clipped to the source. A scalar requests the same halo on both
 sides. Splitting a part preserves the directional halos and disjoint ownership.
+
+## Mapping output ranges to inputs
+
+Subclass `gb.MappedPart` when output indices and input indices use different
+units. For example, each output frame below reads 256 samples with a stride
+of 128. Supply a descriptor for the complete set of valid frames.
+
+```python
+class Frames(gb.MappedPart):
+    def dependencies(self, core_range):
+        first, stop = core_range
+        return first * 128, (stop - 1) * 128 + 256
+
+job = Frames("capture", (0, 1000), minimum=1, sample_bytes=8)
+```
+
+Pass `[job]` to `gb.run`. Each split assigns disjoint half-open output
+intervals in `core_range` and calls `dependencies` on each child. Read
+`read_range` from the original source, including any overlap. The mapping
+must clip source boundaries and retain absolute origins. Set `alignment`
+and `minimum` in output units. Omitting `minimum` disables splitting.
+Use a frozen dataclass with keyword-only fields for additional parameters.
+
+`nbytes` counts the mapped input at `sample_bytes` per input element.
+Include output and scratch in stage workspace estimates. Each child must
+be independently executable and emit only the results it owns.
