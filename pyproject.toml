@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gateburner"
-version = "0.10.0"
+version = "0.11.0"
 description = "Bounded Linux CPU and GPU pipelines with live worker and memory diagnostics"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 classifiers = ["Operating System :: POSIX :: Linux", "Programming Language :: Python :: 3"]
 requires-python = ">=3.12"
-dependencies = ["psutil>=6", "threadpoolctl>=3.8.0", "tqdm>=4.70.2"]
+dependencies = ["numpy>=2", "psutil>=6", "threadpoolctl>=3.8.0", "tqdm>=4.70.2"]
 
 [project.urls]
 Repository = "https://github.com/anarkiwi/gateburner"
@@ -21,7 +21,7 @@ Issues = "https://github.com/anarkiwi/gateburner/issues"
 gateburner = "gateburner.__main__:main"
 
 [project.optional-dependencies]
-dsp = ["numpy>=2", "scipy>=1.13"]
+dsp = ["scipy>=1.13"]
 dev = ["gateburner[test]", "build", "twine"]
 gpu = ["nvidia-ml-py"]
 numba = ["gateburner[dsp]", "numba>=0.60"]

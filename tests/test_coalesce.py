@@ -183,11 +183,11 @@ def test_policy_violations_are_not_divided(tmp_path):
 
     def wide(values):
         calls.append(len(values))
-        return [np.arange(2) / 2 for _ in values]
+        return [value / 2 for value in values]
 
     merged = stage(wide, on_error=lambda *_: None)
     with pytest.raises(gb.PolicyViolation):
-        list(gb.run([1, 2, 3], merged, profile_dir=tmp_path))
+        list(gb.run([np.arange(n) for n in (1, 2, 3)], merged, profile_dir=tmp_path))
     assert calls == [3]
 
 
