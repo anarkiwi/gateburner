@@ -5,6 +5,7 @@ import inspect
 import re
 from functools import lru_cache, partial
 from pathlib import Path
+from typing import NamedTuple
 
 
 def _dotted(call):
@@ -354,7 +355,7 @@ def _implicit(call, names, module, op):
 def _excess(node, names, device):
     """Yield double dtypes by name, method or string, and transfers that may carry one."""
     if _names_double(node, names):
-        yield node.lineno, "excess precision", _key(node, names)
+        yield node, "excess precision", _key(node, names)
     if not isinstance(node, ast.Call):
         return
     key = _key(node.func, names)
@@ -362,11 +363,11 @@ def _excess(node, names, device):
     for dtype in (_dtype(node, module, op), *_converted(node, op)):
         if dtype is not None and _width(dtype, names):
             name = _key(dtype, names) or ast.unparse(dtype)
-            yield dtype.lineno, "excess precision", name
+            yield dtype, "excess precision", name
     if op in {"double", "cdouble"} and not node.args and not node.keywords:
-        yield node.lineno, "excess precision", key
+        yield node, "excess precision", key
     if _moves(node, module, op, names, device) and not _stated(node, names):
-        yield node.lineno, "untyped device transfer", key
+        yield node, "untyped device transfer", key
 
 
 def _issues(nodes, settings, inspected=frozenset()):
@@ -378,14 +379,56 @@ def _issues(nodes, settings, inspected=frozenset()):
             key = _key(node.func, names)
             issue = _violation(node, key, names, *settings)
             if issue:
-                yield node.lineno, issue, key
+                yield node, issue, key
         if precision != "double" and (call or id(node) not in inspected):
             yield from _excess(node, names, device)
 
 
+class PrecisionViolation(NamedTuple):
+    """A numerical precision finding and its location-independent identity."""
+
+    line: int
+    kind: str
+    operation: str
+    fingerprint: tuple
+
+
+def _context(node, parents):
+    """Identify the owning expression and lexical scope of a finding."""
+    expression = node
+    scope = []
+    while node in parents:
+        parent = parents[node]
+        if isinstance(parent, _SCOPES):
+            scope.append(parent.name)
+        if isinstance(parent, ast.Call) and not isinstance(expression, ast.Call):
+            expression = parent
+        node = parent
+    return tuple(reversed(scope)), ast.dump(expression)
+
+
+def precision_violations(source: str | bytes, filename="<unknown>"):
+    """Yield precision findings from Python source without importing it.
+
+    Fingerprints compare occurrences within a file under the same analyzer.
+    Invalid source raises SyntaxError when the iterator is consumed.
+    """
+    tree = ast.parse(source, filename=filename)
+    nodes = list(scoped(tree, bindings(tree.body, {})))
+    parents = {child: node for node, _ in nodes for child in ast.iter_child_nodes(node)}
+    sites = _issues(nodes, ("auto", "single", False, True), _inspected(nodes))
+    for node, kind, key in dict.fromkeys(sites):
+        if kind.startswith(
+            ("implicit double", "excess precision", "untyped device transfer")
+        ):
+            fingerprint = (kind, key, *_context(node, parents))
+            yield PrecisionViolation(node.lineno, kind, key, fingerprint)
+
+
 def _report(path, found):
     """Format distinct findings in order."""
-    for line, issue, key in dict.fromkeys(found):
+    rows = ((node.lineno, issue, key) for node, issue, key in found)
+    for line, issue, key in dict.fromkeys(rows):
         yield f"{path}:{line}: {issue} ({key})"
 
 
@@ -501,7 +544,7 @@ def findings(path):
             if isinstance(node, (ast.Name, ast.Attribute)):
                 key = _key(node, names)
                 if isinstance(node.ctx, ast.Load) and key.startswith(_CPU_FFT):
-                    yield node.lineno, "CPU FFT", key
+                    yield node, "CPU FFT", key
             yield from _excess(node, names, "cuda")
 
     yield from _report(path, violations())

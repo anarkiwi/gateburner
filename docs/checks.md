@@ -99,3 +99,18 @@ this scope automatically. Direct SciPy FFT dispatch raises inside the scope,
 including calls from library helpers. Use `ctx.fft` or install a local SciPy
 backend that forwards to it. Stage output errors include the path of the
 offending array.
+
+### Checking staged Python source
+
+`gateburner.policy.precision_violations(source, filename="<unknown>")`
+accepts text or Python source bytes and yields `PrecisionViolation` records
+without importing the inspected module. Syntax errors propagate with the
+supplied filename. Each record includes a one-based `line`, a `kind`, the
+resolved `operation` or dtype and a hashable `fingerprint`.
+
+Compare fingerprint counts per file using the same analyzer version on
+both revisions. Fingerprints include the enclosing class and function names
+and the offending expression without formatting or source positions.
+Repeated expressions contribute separately. Comparisons and annotations
+can refer to wide types. FFT placement and scheduling rules are excluded.
+The check uses static bindings and cannot infer arbitrary runtime dtypes.
