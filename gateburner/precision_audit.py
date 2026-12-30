@@ -117,7 +117,17 @@ def run(monitor, tests, cuda):
     os.environ["GATEBURNER_AUDIT"] = "1"
     try:
         status = import_module("pytest").main(
-            ["-o", "addopts=", "-p", "no:pysayme", "-q", "--", *tests],
+            [
+                "-o",
+                "addopts=",
+                "-p",
+                "no:pysayme",
+                "-p",
+                "no:cacheprovider",
+                "-q",
+                "--",
+                *tests,
+            ],
             plugins=[monitor],
         )
     finally:

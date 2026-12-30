@@ -21,7 +21,6 @@ def project_fixture(tmp_path, monkeypatch):
         """[tool.gateburner]
 audit_paths = ["kernel.py"]
 audit_tests = ["tests/test_cpu.py"]
-audit_cuda_tests = ["tests/test_device.py"]
 """,
         encoding="utf8",
     )
@@ -33,7 +32,6 @@ def mix(samples, times):
 """,
         encoding="utf8",
     )
-    monkeypatch.setattr(precision_audit.Path, "glob", lambda *_: iter(()))
     yield tmp_path
     sys.modules.pop("kernel", None)
 
@@ -72,6 +70,8 @@ def test_intermediate(project, monkeypatch, dtype):
 def test_incomplete(project, monkeypatch, reason):
     """Require real observations on the requested device and all tests passing."""
     with (project / "pyproject.toml").open("a", encoding="utf8") as out:
+        if reason == "cuda":
+            out.write('audit_cuda_tests = ["tests/test_device.py"]\n')
         out.write('audit_functions."kernel.py" = ["mix"]\n')
 
     def execute(args, plugins):
