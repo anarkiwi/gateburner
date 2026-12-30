@@ -84,3 +84,14 @@ def test_stage_policy(tmp_path):
         f"{path}:5: implicit double promotion (numpy.sqrt)"
     ]
     assert not list(policy.stages(path, precision="double"))
+
+
+def test_module_inventory(tmp_path):
+    """The legacy module inventory stays stable for existing consumers."""
+    path = tmp_path / "samples.py"
+    source = "import numpy as np\nscale = np.sqrt(2)\nx = np.float64(1)\n"
+    path.write_text(source, encoding="utf8")
+    assert list(policy.findings(path)) == [
+        f"{path}:3: excess precision (numpy.float64)"
+    ]
+    assert {issue.line for issue in policy.precision_violations(source)} == {2, 3}

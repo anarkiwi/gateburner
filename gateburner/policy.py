@@ -569,7 +569,6 @@ def findings(path):
 
     def violations():
         nodes = list(scoped(tree, bindings(tree.body, {})))
-        yield from _promotions(nodes)
         for node, names in nodes:
             if isinstance(node, (ast.Name, ast.Attribute)):
                 key = _key(node, names)
