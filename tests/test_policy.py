@@ -452,21 +452,27 @@ def kernel(x: np.float64):
     assert not list(policy.precision_violations(source))
 
 
+def _fingerprint(source):
+    findings = list(policy.precision_violations(source))
+    assert len(findings) == 1
+    return findings[0].fingerprint
+
+
 def test_precision_fingerprints():
     """Keep repeated sites countable and distinguish changed operations and scopes."""
     source = "import numpy as np\ndef kernel():\n    return np.ones(8)\n"
-    (original,) = policy.precision_violations(source)
+    original = _fingerprint(source)
     shifted = "# comment\n" + source.replace("ones(8)", "ones( 8 ), np.ones(8)")
     assert [issue.fingerprint for issue in policy.precision_violations(shifted)] == [
-        original.fingerprint,
-        original.fingerprint,
+        original,
+        original,
     ]
     changed = {
         issue.fingerprint
         for old, new in (("ones", "zeros"), ("8", "16"), ("kernel", "other"))
         for issue in policy.precision_violations(source.replace(old, new))
     }
-    assert len(changed) == 3 and original.fingerprint not in changed
+    assert len(changed) == 3 and original not in changed
 
 
 def test_precision_syntax_error():
@@ -479,6 +485,4 @@ def test_precision_syntax_error():
 def test_explicit_precision_site():
     """One dtype argument produces a single finding tied to the allocation."""
     source = "import numpy as np; np.zeros(8, dtype=np.float64)"
-    (zeros,) = policy.precision_violations(source)
-    (ones,) = policy.precision_violations(source.replace("zeros", "ones"))
-    assert zeros.fingerprint != ones.fingerprint
+    assert _fingerprint(source) != _fingerprint(source.replace("zeros", "ones"))
