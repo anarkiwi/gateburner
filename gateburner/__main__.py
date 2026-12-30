@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import checks
+from . import checks, precision_audit
 
 _ADVICE = {
     "full": "one oversized request or max_items ends batches early",
@@ -245,10 +245,12 @@ def show(state, command):
 
 def main():
     """Inspect snapshots without importing the application."""
+    if sys.argv[1:2] == ["audit"]:
+        return precision_audit.main(sys.argv[2:])
     if sys.argv[1:2] == ["check"]:
         return checks.main(sys.argv[2:])
     parser = argparse.ArgumentParser(
-        epilog="Use gateburner check --help for development gates."
+        epilog="Use gateburner audit --help or gateburner check --help for development gates."
     )
     parser.add_argument(
         "command", choices=["status", "stack", "workers", "memory", "explain"]

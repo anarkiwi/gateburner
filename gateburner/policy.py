@@ -370,9 +370,37 @@ def _excess(node, names, device):
         yield node, "untyped device transfer", key
 
 
+def _promotions(nodes):
+    """Load NumPy only for sources referring to it."""
+    if not any(
+        isinstance(node, ast.Name)
+        and names.get(node.id, node.id).partition(".")[0] == "numpy"
+        for node, names in nodes
+    ):
+        return
+    from . import promotion  # pylint: disable=import-outside-toplevel
+
+    resolved = {}
+    casts = {}
+    for node, names in nodes:
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            resolved[node] = _key(node, names)
+        if isinstance(node, ast.Call):
+            key = resolved[node.func] = _key(node.func, names)
+            module, _, op = key.rpartition(".")
+            dtype = _dtype(node, module, op)
+            if dtype is not None and (
+                module == "numpy" or op in {"astype", "sum", "cumsum", "mean"}
+            ):
+                casts[node] = _key(dtype, names).removeprefix("numpy.")
+    yield from promotion.findings(nodes[0][0], resolved, casts)
+
+
 def _issues(nodes, settings, inspected=frozenset()):
     """Yield the line, kind and name of each violation of one policy."""
     device, precision, *_ = settings
+    if precision != "double":
+        yield from _promotions(nodes)
     for node, names in nodes:
         call = isinstance(node, ast.Call)
         if call:
@@ -530,7 +558,7 @@ def dsp_violations(path):
     """Check every scope of a DSP source file, including initialization and indirect callbacks."""
     path = Path(path)
     tree = _source(path, path.stat().st_mtime_ns)
-    nodes = scoped(tree, bindings(tree.body, {}))
+    nodes = list(scoped(tree, bindings(tree.body, {})))
     found = _issues(nodes, ("auto", "single", False, True))
     yield from _report(path, (row for row in found if row[1] != "nested scheduler"))
 
@@ -540,7 +568,8 @@ def findings(path):
     tree = _source(path, path.stat().st_mtime_ns)
 
     def violations():
-        for node, names in scoped(tree, bindings(tree.body, {})):
+        nodes = list(scoped(tree, bindings(tree.body, {})))
+        for node, names in nodes:
             if isinstance(node, (ast.Name, ast.Attribute)):
                 key = _key(node, names)
                 if isinstance(node.ctx, ast.Load) and key.startswith(_CPU_FFT):

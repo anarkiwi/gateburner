@@ -114,3 +114,35 @@ and the offending expression without formatting or source positions.
 Repeated expressions contribute separately. Comparisons and annotations
 can refer to wide types. FFT placement and scheduling rules are excluded.
 The check uses static bindings and cannot infer arbitrary runtime dtypes.
+
+## Precision audits
+
+Install Gateburner and pytest in the project environment. Declare the production
+sources and pytest node IDs in pyproject.toml.
+
+```toml
+[tool.gateburner]
+audit_paths = ["radio/dsp.py", "radio/kernels"]
+audit_tests = ["tests/test_dsp.py::test_demodulate"]
+audit_cuda_tests = ["tests/test_dsp.py::test_cuda"]
+audit_functions."radio/dsp.py" = ["demodulate", "mix"]
+```
+
+Run `python -m gateburner audit` from the checkout root. It enables
+`GATEBURNER_AUDIT=1`, runs CPU tests and adds configured CUDA probes on
+Linux hosts with NVIDIA device nodes. Use `--cuda` to require the CUDA suite
+alone. Failed or skipped tests, no observed typed results, or missing device
+results for a CUDA run fail the command.
+
+The audit instruments calls, binary arithmetic and unary expressions in imported
+Python functions and classes under audit_paths. Optional audit_functions entries
+select top-level functions in mixed-purpose files, for example to separate exact
+clock metadata from sample arithmetic. NumPy, CuPy and Torch values are checked
+before a later cast can hide a wide intermediate. Exercise actual DSP paths with
+representative inputs. Unexecuted branches, native kernel internals and separate
+worker processes are outside this observation boundary. Use explicit assertions
+for contracts such as integer index preservation.
+
+The static precision API also propagates known NumPy dtypes through assignments,
+ufuncs and arithmetic using NumPy's type resolver. Dynamic input types require
+runtime probes. No project source is executed by the static API.

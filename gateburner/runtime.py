@@ -59,7 +59,8 @@ def _resident(value):
     )
 
 
-def _check(value):
+def check_precision(value):
+    """Reject wide array and scalar results at an observation boundary."""
     if not hasattr(type(value), "dtype"):
         return
     if type(value).__module__.partition(".")[0] in {"numpy", "cupy", "torch"}:
@@ -89,10 +90,10 @@ class _Watch:
                 else None
             )
         if event == "return":
-            _check(result)
+            check_precision(result)
         if event in ("line", "return") and _safe_locals(frame.f_code):
             for value in frame.f_locals.values():
-                _check(value)
+                check_precision(value)
         return self.trace
 
     def copy(self, source):
@@ -124,7 +125,7 @@ class _Watch:
                 raise PolicyRuntimeError(f"untracked device operation {name}")
         elif event == "return" and self.single:
             if _resident(value) and _project(frame.f_back or frame):
-                _check(value)
+                check_precision(value)
         elif event == "call" and self.cuda:
             module = _module(frame)
             name = frame.f_code.co_name
@@ -161,7 +162,7 @@ def _torch_mode(watch):
                 watch.copy(args[0])
             result = func(*args, **(kwargs or {}))
             if watch.single:
-                _check(result)
+                check_precision(result)
             guarded = name.startswith(("aten::_fft", "aten::convolution")) or (
                 watch.strict and name.startswith("aten::_to_copy")
             )
