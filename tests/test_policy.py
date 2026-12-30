@@ -413,3 +413,76 @@ def test_dynamic_array_namespace(tmp_path):
         encoding="utf8",
     )
     assert len(list(policy.dsp_violations(path))) == 2
+
+
+def test_precision_blob():
+    """Inspect source bytes without importing code or losing original line numbers."""
+    source = (
+        b"# coding: latin-1\n# caf\xe9\n"
+        b"from numpy import zeros as allocate\n"
+        b"import torch\n"
+        b"raise RuntimeError()\n"
+        b"def kernel(x):\n"
+        b"    a = allocate(8).astype('f4')\n"
+        b"    b = x.astype('f8')\n"
+        b"    return torch.as_tensor(a + b, device='cuda')\n"
+    )
+    found = list(policy.precision_violations(source, "kernel.py"))
+    assert [(issue.line, issue.kind) for issue in found] == [
+        (7, "implicit double allocation"),
+        (8, "excess precision"),
+        (9, "untyped device transfer"),
+    ]
+    assert found[0].operation == "numpy.zeros"
+    assert found[2].operation == "torch.as_tensor"
+
+
+def test_precision_inspection():
+    """Comparisons, annotations and placement rules do not introduce wide data."""
+    source = """
+import numpy as np
+from multiprocessing import Pool
+
+def kernel(x: np.float64):
+    if x.dtype == np.float64 or isinstance(x, np.float64):
+        return np.zeros(8, dtype=np.float32)
+    with Pool() as pool:
+        return pool.map(np.fft.rfft, x), np.fft.fft(x)
+"""
+    assert not list(policy.precision_violations(source))
+
+
+def _fingerprint(source):
+    findings = list(policy.precision_violations(source))
+    assert len(findings) == 1
+    return findings[0].fingerprint
+
+
+def test_precision_fingerprints():
+    """Keep repeated sites countable and distinguish changed operations and scopes."""
+    source = "import numpy as np\ndef kernel():\n    return np.ones(8)\n"
+    original = _fingerprint(source)
+    shifted = "# comment\n" + source.replace("ones(8)", "ones( 8 ), np.ones(8)")
+    assert [issue.fingerprint for issue in policy.precision_violations(shifted)] == [
+        original,
+        original,
+    ]
+    changed = {
+        issue.fingerprint
+        for old, new in (("ones", "zeros"), ("8", "16"), ("kernel", "other"))
+        for issue in policy.precision_violations(source.replace(old, new))
+    }
+    assert len(changed) == 3 and original not in changed
+
+
+def test_precision_syntax_error():
+    """Report unparseable sources with their supplied path."""
+    with pytest.raises(SyntaxError) as error:
+        list(policy.precision_violations("x =", filename="invalid.py"))
+    assert error.value.filename == "invalid.py"
+
+
+def test_explicit_precision_site():
+    """One dtype argument produces a single finding tied to the allocation."""
+    source = "import numpy as np; np.zeros(8, dtype=np.float64)"
+    assert _fingerprint(source) != _fingerprint(source.replace("zeros", "ones"))
