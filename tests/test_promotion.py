@@ -1,5 +1,7 @@
 """Exercise NumPy promotion diagnostics without executing source under review."""
 
+from runpy import run_path
+
 import pytest
 
 from gateburner import policy
@@ -95,3 +97,15 @@ def test_module_inventory(tmp_path):
         f"{path}:3: excess precision (numpy.float64)"
     ]
     assert {issue.line for issue in policy.precision_violations(source)} == {2, 3}
+
+
+def test_launch_and_inventory(tmp_path):
+    """Keep advisory inference separate from existing worker admission contracts."""
+    path = tmp_path / "tone.py"
+    source = "import numpy as np\ndef tone():\n    return np.sqrt(2)\n"
+    path.write_text(source, encoding="utf8")
+    policy.enforce(run_path(str(path))["tone"], "cpu", "single", strict=False, dsp=True)
+    assert not list(policy.dsp_violations(path))
+    assert [row.operation for row in policy.precision_violations(source)] == [
+        "numpy.sqrt"
+    ]

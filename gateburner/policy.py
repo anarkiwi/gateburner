@@ -396,10 +396,10 @@ def _promotions(nodes):
     yield from promotion.findings(nodes[0][0], resolved, casts)
 
 
-def _issues(nodes, settings, inspected=frozenset()):
+def _issues(nodes, settings, inspected=frozenset(), *, promotions=False):
     """Yield the line, kind and name of each violation of one policy."""
     device, precision, *_ = settings
-    if precision != "double":
+    if promotions and precision != "double":
         yield from _promotions(nodes)
     for node, names in nodes:
         call = isinstance(node, ast.Call)
@@ -444,7 +444,9 @@ def precision_violations(source: str | bytes, filename="<unknown>"):
     tree = ast.parse(source, filename=filename)
     nodes = list(scoped(tree, bindings(tree.body, {})))
     parents = {child: node for node, _ in nodes for child in ast.iter_child_nodes(node)}
-    sites = _issues(nodes, ("auto", "single", False, True), _inspected(nodes))
+    sites = _issues(
+        nodes, ("auto", "single", False, True), _inspected(nodes), promotions=True
+    )
     for node, kind, key in dict.fromkeys(sites):
         if kind.startswith(
             ("implicit double", "excess precision", "untyped device transfer")
@@ -486,7 +488,7 @@ def _helper(fn, names, device, precision, strict, dsp):
     )
 
 
-def _scan(path, tree, roots):
+def _scan(path, tree, roots, *, promotions=False):
     helpers = {fn.name: fn for fn in tree.body if isinstance(fn, ast.FunctionDef)}
     outer = bindings(tree.body, {})
     pending = list(roots)
@@ -503,7 +505,9 @@ def _scan(path, tree, roots):
                 key = _key(node.func, names)
                 if key in helpers:
                     pending.append(_helper(helpers[key], outer, *settings))
-        yield from _report(path, _issues(nodes, settings, _inspected(nodes)))
+        yield from _report(
+            path, _issues(nodes, settings, _inspected(nodes), promotions=promotions)
+        )
 
 
 def stages(path, device="cpu", precision="single"):
@@ -524,7 +528,7 @@ def stages(path, device="cpu", precision="single"):
                         opts.get("dsp") == "True",
                     )
                 )
-    yield from _scan(path, tree, roots)
+    yield from _scan(path, tree, roots, promotions=True)
 
 
 def enforce(fn, device, precision, *, strict=True, dsp=False):

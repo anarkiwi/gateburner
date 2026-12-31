@@ -146,3 +146,8 @@ for contracts such as integer index preservation.
 The static precision API also propagates known NumPy dtypes through assignments,
 ufuncs and arithmetic using NumPy's type resolver. Dynamic input types require
 runtime probes. No project source is executed by the static API.
+
+Inferred promotions are checked by `precision_violations` and explicit stage
+scans (`gateburner check --static`). The legacy `dsp_violations` inventory and
+worker launch checks retain their explicit dtype and placement rules. Use
+`gateburner audit` to verify data-dependent promotions during execution.
